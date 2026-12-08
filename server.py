@@ -10,6 +10,121 @@ import os
 import random
 import socket
 import threading
+import time
+from datetime import datetime, timezone, timedelta
+
+ADMIN_KEY = "ziadshamad"
+CAIRO_TZ = timezone(timedelta(hours=2))
+SERVER_STARTED_AT = datetime.now(CAIRO_TZ).strftime("%Y-%m-%d %I:%M %p")
+STATS = {
+    "totalVisits": 0,
+    "totalRoomsCreated": 0,
+    "totalGamesStarted": 0,
+    "activeSessions": {},  # ip -> last_seen_ts
+    "activity": [],        # list of {time, icon, text}
+}
+
+def cairo_now_str():
+    return datetime.now(CAIRO_TZ).strftime("%I:%M:%S %p — %d/%m")
+
+def log_activity(icon, text):
+    STATS["activity"].insert(0, {"time": cairo_now_str(), "icon": icon, "text": text})
+    if len(STATS["activity"]) > 150:
+        STATS["activity"].pop()
+
+def render_admin_html(key):
+    return f'''<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>لوحة متابعة Flip 7</title>
+  <style>
+    * {{ box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; }}
+    body {{ margin: 0; min-height: 100vh; background: #07191b; color: #f8fafc; padding: 16px; }}
+    .wrap {{ max-width: 960px; margin: 0 auto; }}
+    h1 {{ margin: 0 0 4px; color: #f5c451; font-size: 22px; }}
+    .sub {{ font-size: 12px; color: #99d5cf; margin: 0 0 16px; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }}
+    .kpi {{ background: rgba(16, 48, 52, 0.85); border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 14px; text-align: center; }}
+    .kpi .num {{ font-size: 28px; font-weight: 900; color: #f5c451; }}
+    .kpi .lbl {{ font-size: 12px; color: #99d5cf; margin-top: 4px; font-weight: 700; }}
+    .panel {{ background: rgba(10, 30, 33, 0.85); border: 1px solid rgba(255,255,255,0.12); border-radius: 16px; padding: 14px; margin-bottom: 14px; }}
+    .panel h2 {{ margin: 0 0 10px; font-size: 15px; color: #34d399; }}
+    .room-item {{ padding: 10px; border-radius: 11px; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08); margin-bottom: 8px; }}
+    .log-row {{ display: flex; justify-content: space-between; gap: 10px; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 13px; }}
+    .log-time {{ color: #f5c451; font-size: 11px; white-space: nowrap; direction: ltr; }}
+    .badge {{ display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 800; background: rgba(52,211,153,0.2); color: #34d399; }}
+    .empty {{ text-align: center; color: #99d5cf; opacity: 0.7; font-size: 13px; padding: 10px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>📊 لوحة متابعة لعبة مؤمن (Flip 7)</h1>
+    <p class="sub">تحديث تلقائي كل 5 ثواني • بداية تشغيل السيرفر: <span id="started">—</span></p>
+    <div class="grid">
+      <div class="kpi"><div class="num" id="k-online">0</div><div class="lbl">فاتحين دلوقتي</div></div>
+      <div class="kpi"><div class="num" id="k-rooms">0</div><div class="lbl">رومات شغالة</div></div>
+      <div class="kpi"><div class="num" id="k-visits">0</div><div class="lbl">إجمالي الزيارات</div></div>
+      <div class="kpi"><div class="num" id="k-games">0</div><div class="lbl">جيمات اتلعبت</div></div>
+    </div>
+    <div class="panel">
+      <h2>🎮 الرومات المفتوحة دلوقتي</h2>
+      <div id="rooms-box" class="empty">مفيش رومات مفتوحة حالياً</div>
+    </div>
+    <div class="panel">
+      <h2>🕒 سجل الدخول والنشاط (توقيت مصر)</h2>
+      <div id="logs-box" class="empty">مفيش نشاط لسه</div>
+    </div>
+  </div>
+  <script>
+    const KEY = {json.dumps(key)};
+    function esc(s) {{ return String(s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+    async function refresh() {{
+      try {{
+        const r = await fetch('/api/admin/stats?key=' + encodeURIComponent(KEY));
+        if (!r.ok) return;
+        const d = await r.json();
+        document.getElementById('started').textContent = d.startedAt;
+        document.getElementById('k-online').textContent = d.onlineNow;
+        document.getElementById('k-rooms').textContent = d.activeRooms.length;
+        document.getElementById('k-visits').textContent = d.totalVisits;
+        document.getElementById('k-games').textContent = d.totalGamesStarted;
+        const rb = document.getElementById('rooms-box');
+        if (!d.activeRooms.length) {{
+          rb.innerHTML = '<div class="empty">مفيش رومات مفتوحة حالياً</div>';
+        }} else {{
+          rb.innerHTML = d.activeRooms.map(rm => `
+            <div class="room-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong>${{esc(rm.roomName)}} (كود: ${{esc(rm.code)}})</strong>
+                <span class="badge">${{rm.phase === 'waiting' ? 'في الانتظار' : 'الجولة ' + rm.round}} • ${{rm.players.length}} لاعبين</span>
+              </div>
+              <div style="font-size:12px;color:#99d5cf;margin-top:6px;">
+                اللاعبون: ${{rm.players.map(p => esc(p.name) + ' (' + p.totalScore + ')').join(' ، ')}}
+              </div>
+            </div>
+          `).join('');
+        }}
+        const lb = document.getElementById('logs-box');
+        if (!d.activity.length) {{
+          lb.innerHTML = '<div class="empty">مفيش نشاط لسه</div>';
+        }} else {{
+          lb.innerHTML = d.activity.map(a => `
+            <div class="log-row">
+              <div>${{a.icon}} ${{esc(a.text)}}</div>
+              <div class="log-time">${{esc(a.time)}}</div>
+            </div>
+          `).join('');
+        }}
+      }} catch (_) {{}}
+    }}
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>'''
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -634,7 +749,12 @@ class Flip7Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        client_ip = (self.headers.get("X-Forwarded-For") or self.client_address[0] or "unknown").split(",")[0].strip()
         if parsed.path in ("/", "/index.html"):
+            with ROOMS_LOCK:
+                STATS["totalVisits"] += 1
+                STATS["activeSessions"][client_ip] = time.time()
+                log_activity("👀", f"زيارة جديدة للموقع ({client_ip})")
             with open(INDEX_PATH, "rb") as f:
                 data = f.read()
             self.send_response(200)
@@ -660,6 +780,58 @@ class Flip7Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "Audio not found"}, 404)
             return
 
+        if parsed.path == "/admin":
+            qs = parse_qs(parsed.query)
+            key = (qs.get("key", [""])[0]).strip()
+            if key != ADMIN_KEY:
+                html_403 = "<html dir='rtl'><body style='background:#07191b;color:#fb7185;font-family:sans-serif;text-align:center;padding:50px;'><h2>🔒 كلمة السر غير صحيحة</h2></body></html>".encode("utf-8")
+                self.send_response(403)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_403)))
+                self.end_headers()
+                self.wfile.write(html_403)
+                return
+            html_bytes = render_admin_html(key).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(html_bytes)
+            return
+
+        if parsed.path == "/api/admin/stats":
+            qs = parse_qs(parsed.query)
+            key = (qs.get("key", [""])[0]).strip()
+            if key != ADMIN_KEY:
+                self.send_json({"error": "Unauthorized"}, 403)
+                return
+            now = time.time()
+            with ROOMS_LOCK:
+                STATS["activeSessions"] = {ip: ts for ip, ts in STATS["activeSessions"].items() if now - ts <= 30}
+                active_rooms = []
+                in_rooms_count = 0
+                for r in ROOMS.values():
+                    in_rooms_count += sum(1 for p in r["players"] if not p["isBot"])
+                    active_rooms.append({
+                        "code": r["code"],
+                        "roomName": r["roomName"],
+                        "phase": r["phase"],
+                        "round": r["round"],
+                        "players": [{"name": p["name"], "totalScore": p["totalScore"]} for p in r["players"]],
+                    })
+                payload = {
+                    "startedAt": SERVER_STARTED_AT,
+                    "onlineNow": max(len(STATS["activeSessions"]), in_rooms_count),
+                    "totalVisits": STATS["totalVisits"],
+                    "totalRoomsCreated": STATS["totalRoomsCreated"],
+                    "totalGamesStarted": STATS["totalGamesStarted"],
+                    "activeRooms": active_rooms,
+                    "activity": STATS["activity"],
+                }
+            self.send_json(payload)
+            return
+
         if parsed.path == "/api/health":
             self.send_json({"ok": True, "rooms": len(ROOMS)})
             return
@@ -679,6 +851,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
             code = (qs.get("room", [""])[0]).strip().upper()
             pid = (qs.get("player", [""])[0]).strip()
             with ROOMS_LOCK:
+                STATS["activeSessions"][client_ip] = time.time()
                 room = ROOMS.get(code)
                 if not room:
                     self.send_json({"closed": True})
@@ -748,6 +921,8 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     "nextPid": 2,
                 }
                 ROOMS[code] = room
+                STATS["totalRoomsCreated"] += 1
+                log_activity("🏠", f"{player_name} عمل روم جديدة ({room_name} — كود {code})")
                 self.send_json({"playerId": host_id, "room": serialize_room(room)})
                 return
 
@@ -780,6 +955,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     "lastCardId": None,
                 })
                 add_log(room, f"انضم {player_name} للروم.")
+                log_activity("👤", f"{player_name} دخل روم {code}")
                 room["version"] += 1
                 self.send_json({"playerId": pid, "room": serialize_room(room)})
                 return
@@ -951,6 +1127,8 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 room["dealerIndex"] = 0
                 for p in room["players"]:
                     p["totalScore"] = 0
+                STATS["totalGamesStarted"] += 1
+                log_activity("🃏", f"بدأ جيم في روم {code} ({len(room['players'])} لاعبين)")
                 start_round(room)
                 self.send_json({"room": serialize_room(room)})
                 return
