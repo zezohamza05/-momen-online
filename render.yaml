@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: flip7-momen-online
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python3 server.py

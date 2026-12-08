@@ -1,0 +1,7 @@
+طريقة رفع السيرفر أونلاين مجاناً على Render.com (في 3 دقايق):
+1. اعمل حساب مجاني على GitHub.com وارفع ملفات الفولدر ده في Repository جديد (New Repository -> uploading an existing file).
+2. ادخل على Render.com وسجّل بحساب GitHub بتاعك.
+3. اضغط New + -> Web Service -> اختار الـ Repository بتاعك.
+4. في Start Command اكتب: python3 server.py واختار الباقة Free واضغط Deploy.
+5. بعد دقيقتين هيطلعلك لينك زي: https://flip7-momen-online.onrender.com
+6. افتح تطبيق "مؤمن" على الموبايل -> اضغط "🌐 أونلاين" -> حط اللينك ده واضغط "اتصال أونلاين" (هيتحفظ عندك ومش هتكتبه تاني!).

@@ -1,0 +1,1065 @@
+#!/usr/bin/env python3
+"""
+Flip 7 — Local Wi-Fi / Hotspot Multiplayer Server (v2 with Skrew-style Reveal Events)
+Zero external dependencies (Python 3 standard library only).
+Run: python3 server.py
+"""
+
+import json
+import os
+import random
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+PORT = int(os.environ.get("PORT", "8000"))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+INDEX_PATH = os.path.join(BASE_DIR, "index.html")
+AUDIO_DIR = os.path.join(BASE_DIR, "audio")
+
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
+
+ARABIC_NUMS = {
+    0: "زيرو", 1: "واحد", 2: "اتنين", 3: "تلاتة", 4: "أربعة",
+    5: "خمسة", 6: "ستة", 7: "سبعة", 8: "تمانية", 9: "تسعة",
+    10: "عشرة", 11: "حداشر", 12: "اتناشر",
+}
+
+
+def get_lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
+
+
+def create_official_deck():
+    cards = []
+    uid = 1
+    cards.append({"id": uid, "type": "number", "value": 0, "key": "num_0", "label": "0"})
+    uid += 1
+    for n in range(1, 13):
+        for _ in range(n):
+            cards.append({"id": uid, "type": "number", "value": n, "key": f"num_{n}", "label": str(n)})
+            uid += 1
+    for val in (2, 4, 6, 8, 10):
+        cards.append({"id": uid, "type": "modifier", "modType": "add", "value": val, "key": f"mod_+{val}", "label": f"+{val}"})
+        uid += 1
+    cards.append({"id": uid, "type": "modifier", "modType": "x2", "value": 2, "key": "mod_x2", "label": "x2"})
+    uid += 1
+    for _ in range(3):
+        cards.append({"id": uid, "type": "action", "actionType": "second_chance", "key": "act_second_chance", "label": "فرصة تانية"})
+        uid += 1
+        cards.append({"id": uid, "type": "action", "actionType": "freeze", "key": "act_freeze", "label": "تجميد"})
+        uid += 1
+        cards.append({"id": uid, "type": "action", "actionType": "flip_three", "key": "act_flip_three", "label": "اسحب 3 كروت"})
+        uid += 1
+    random.shuffle(cards)
+    return cards
+
+
+def calc_round_score(player):
+    if player["status"] == "busted":
+        return {"numSum": 0, "afterX2": 0, "addBonus": 0, "flip7Bonus": 0, "total": 0, "hasX2": False}
+    num_sum = sum(c["value"] for c in player["numbers"])
+    has_x2 = any(m["modType"] == "x2" for m in player["modifiers"])
+    after_x2 = num_sum * 2 if has_x2 else num_sum
+    add_bonus = sum(m["value"] for m in player["modifiers"] if m["modType"] == "add")
+    flip7_bonus = 15 if len(player["numbers"]) >= 7 else 0
+    return {
+        "numSum": num_sum,
+        "afterX2": after_x2,
+        "addBonus": add_bonus,
+        "flip7Bonus": flip7_bonus,
+        "total": after_x2 + add_bonus + flip7_bonus,
+        "hasX2": has_x2,
+    }
+
+
+def add_log(room, text):
+    room["logs"].insert(0, text)
+    if len(room["logs"]) > 40:
+        room["logs"].pop()
+    room["liveMessage"] = text
+
+
+def push_event(room, kind, **kwargs):
+    room["nextEventId"] += 1
+    ev = {"id": room["nextEventId"], "kind": kind}
+    ev.update(kwargs)
+    room["events"].append(ev)
+    if len(room["events"]) > 30:
+        room["events"] = room["events"][-30:]
+
+
+def draw_card(room):
+    if not room["deck"]:
+        if not room["discard"]:
+            return None
+        room["deck"] = room["discard"][:]
+        random.shuffle(room["deck"])
+        room["discard"] = []
+        add_log(room, "تم إعادة تفنيط الكروت المستعملة.")
+    return room["deck"].pop()
+
+
+def active_players(room):
+    return [p for p in room["players"] if p["status"] == "active"]
+
+
+def is_round_over(room):
+    if any(p["status"] == "flip7" for p in room["players"]):
+        return True
+    return len(active_players(room)) == 0
+
+
+def find_next_active(room, from_idx):
+    n = len(room["players"])
+    for step in range(1, n + 1):
+        idx = (from_idx + step) % n
+        if room["players"][idx]["status"] == "active":
+            return idx
+    return -1
+
+
+def finish_round(room):
+    room["pendingAction"] = None
+    room["dealQueue"] = []
+    room["queuedActions"] = []
+    room["phase"] = "round_end"
+
+    rows = []
+    for p in room["players"]:
+        sc = calc_round_score(p)
+        p["totalScore"] += sc["total"]
+        rows.append({"playerId": p["id"], "name": p["name"], "status": p["status"], "score": sc, "totalScore": p["totalScore"]})
+
+    room["lastRoundSummary"] = rows
+    winners = [p for p in room["players"] if p["totalScore"] >= room["targetScore"]]
+    if winners:
+        room["phase"] = "game_over"
+        champion = max(room["players"], key=lambda x: x["totalScore"])
+        room["championName"] = champion["name"]
+        add_log(room, f"🏆 مبروك {champion['name']} كسب الجيم بـ {champion['totalScore']} نقطة!")
+        push_event(
+            room,
+            "win",
+            cardKey="num_7",
+            audioKey="ev_win",
+            callName=champion["name"],
+            title=f"مبروك يا {champion['name']}!",
+            subtitle=f"كسب الجيم بـ {champion['totalScore']} نقطة",
+            speech=f"مبروك يا {champion['name']}! كسبت الجيم!",
+        )
+    else:
+        room["championName"] = None
+        add_log(room, f"انتهت الجولة {room['round']} — جاهزين للجولة الجاية.")
+    room["version"] += 1
+
+
+def start_round(room):
+    for p in room["players"]:
+        room["discard"].extend(p["numbers"])
+        room["discard"].extend(p["modifiers"])
+        if p["secondChanceCard"]:
+            room["discard"].append(p["secondChanceCard"])
+        p["numbers"] = []
+        p["modifiers"] = []
+        p["hasSecondChance"] = False
+        p["secondChanceCard"] = None
+        p["status"] = "active"
+        p["lastCardId"] = None
+
+    room["phase"] = "dealing"
+    room["pendingAction"] = None
+    room["queuedActions"] = []
+    room["lastRoundSummary"] = None
+    n = len(room["players"])
+    room["dealQueue"] = [(room["dealerIndex"] + i) % n for i in range(n)]
+    add_log(room, f"--- بداية الجولة {room['round']} (الموزع: {room['players'][room['dealerIndex']]['name']}) ---")
+    continue_flow(room)
+
+
+def apply_drawn_card(room, player, card, silent_deal=False):
+    player["lastCardId"] = card["id"]
+
+    if card["type"] == "number":
+        num_word = ARABIC_NUMS.get(card["value"], str(card["value"]))
+        dup = any(c["value"] == card["value"] for c in player["numbers"])
+        if dup:
+            if player["hasSecondChance"]:
+                room["discard"].append(card)
+                if player["secondChanceCard"]:
+                    room["discard"].append(player["secondChanceCard"])
+                player["hasSecondChance"] = False
+                player["secondChanceCard"] = None
+                add_log(room, f"❤️ {player['name']} سحب {card['value']} متكرر لكن الفرصة التانية أنقذته!")
+                push_event(
+                    room,
+                    "rescue",
+                    cardKey="act_second_chance",
+                    audioKey="ev_rescue",
+                    callName=player["name"],
+                    dupKey=card["key"],
+                    title=f"فرصة تانية أنقذت {player['name']}!",
+                    subtitle=f"اترمى كارت {card['value']} المتكرر وكمل الجولة",
+                    speech=f"فرصة تانية أنقذت {player['name']}!",
+                )
+            else:
+                room["discard"].append(card)
+                player["status"] = "busted"
+                add_log(room, f"💥 {player['name']} سحب {card['value']} متكرر واتحرق! (0 نقطة)")
+                push_event(
+                    room,
+                    "bust",
+                    cardKey=card["key"],
+                    audioKey="ev_bust",
+                    callName=player["name"],
+                    title=f"{player['name']} اتحرق!",
+                    subtitle=f"سحب رقم {card['value']} متكرر وخرج بصفر نقطة",
+                    speech=f"{player['name']} اتحرق!",
+                )
+        else:
+            player["numbers"].append(card)
+            player["numbers"].sort(key=lambda c: c["value"])
+            add_log(room, f"{player['name']} سحب رقم {card['value']}.")
+            if len(player["numbers"]) >= 7:
+                player["status"] = "flip7"
+                add_log(room, f"🔥 {player['name']} عمل FLIP 7! (+15 بونص ونهاية الجولة فوراً)")
+                push_event(
+                    room,
+                    "flip7",
+                    cardKey=card["key"],
+                    audioKey="ev_flip7",
+                    callName=player["name"],
+                    title=f"FLIP 7! {player['name']} قفّل الجولة!",
+                    subtitle="جمع 7 أرقام مختلفة وكسب +15 نقطة بونص",
+                    speech=f"فليب سيفن! {player['name']} قفّل الجولة!",
+                )
+            elif not silent_deal:
+                push_event(
+                    room,
+                    "number",
+                    cardKey=card["key"],
+                    audioKey=card["key"],
+                    cardValue=card["value"],
+                    title=f"رقم {card['value']}",
+                    subtitle=f"{player['name']} سحب كارت {card['value']}",
+                    speech=f"{num_word}",
+                )
+        return False
+
+    if card["type"] == "modifier":
+        player["modifiers"].append(card)
+        add_log(room, f"✨ {player['name']} سحب كارت تعديل {card['label']}!")
+        if card["modType"] == "x2":
+            speech = "دابل إكس اتنين!"
+            title = "دابل ×2!"
+        else:
+            val_word = ARABIC_NUMS.get(card["value"], str(card["value"]))
+            speech = f"بونص زائد {val_word}!"
+            title = f"بونص {card['label']}!"
+        if not silent_deal:
+            push_event(
+                room,
+                "modifier",
+                cardKey=card["key"],
+                audioKey=card["key"].replace("+", "plus"),
+                modType=card["modType"],
+                title=title,
+                subtitle=f"{player['name']} سحب {card['label']}",
+                speech=speech,
+            )
+        return False
+
+    if card["type"] == "action":
+        atype = card["actionType"]
+        if atype == "second_chance":
+            if not player["hasSecondChance"]:
+                player["hasSecondChance"] = True
+                player["secondChanceCard"] = card
+                add_log(room, f"❤️ {player['name']} حصل على كارت فرصة تانية.")
+                push_event(
+                    room,
+                    "second_chance",
+                    cardKey="act_second_chance",
+                    audioKey="act_second_chance",
+                    title="فرصة تانية!",
+                    subtitle=f"{player['name']} معاه قلب الحماية",
+                    speech="فرصة تانية!",
+                )
+                return False
+            eligible = [p for p in active_players(room) if p["id"] != player["id"] and not p["hasSecondChance"]]
+            if not eligible:
+                room["discard"].append(card)
+                add_log(room, "❤️ كارت فرصة تانية إضافي اترمى لعدم وجود لاعب متاح.")
+                return False
+            if len(eligible) == 1:
+                t = eligible[0]
+                t["hasSecondChance"] = True
+                t["secondChanceCard"] = card
+                add_log(room, f"❤️ {player['name']} ادّى فرصة تانية لـ {t['name']}.")
+                push_event(
+                    room,
+                    "second_chance",
+                    cardKey="act_second_chance",
+                    audioKey="act_second_chance",
+                    callName=t["name"],
+                    title=f"فرصة تانية لـ {t['name']}!",
+                    subtitle=f"{player['name']} ادّاله كارت القلب",
+                    speech=f"فرصة تانية لـ {t['name']}!",
+                )
+                return False
+            room["pendingAction"] = {
+                "actorId": player["id"],
+                "card": card,
+                "eligibleIds": [p["id"] for p in eligible],
+                "desc": f"{player['name']} معاه فرصة تانية بالفعل — اختار لاعب تديله الكارت:",
+            }
+            return True
+
+        if atype in ("freeze", "flip_three"):
+            eligible = active_players(room)
+            if not eligible:
+                room["discard"].append(card)
+                return False
+            if len(eligible) == 1:
+                execute_targeted_action(room, player, card, eligible[0])
+                return False
+            desc = (
+                f"{player['name']} سحب كارت تجميد (Freeze)! اختار لاعب يتجمّد ويحتفظ بنقطه:"
+                if atype == "freeze"
+                else f"{player['name']} سحب كارت 3 سيوف (Flip Three)! اختار لاعب يسحب 3 كروت ورا بعض:"
+            )
+            push_event(
+                room,
+                "power_drawn",
+                cardKey=card["key"],
+                audioKey=card["key"],
+                actionType=atype,
+                title="كارت تجميد!" if atype == "freeze" else "تلات سيوف!",
+                subtitle=f"{player['name']} بيختار الضحية...",
+                speech="كارت تجميد!" if atype == "freeze" else "تلات سيوف!",
+            )
+            room["pendingAction"] = {
+                "actorId": player["id"],
+                "card": card,
+                "eligibleIds": [p["id"] for p in eligible],
+                "desc": desc,
+            }
+            return True
+    return False
+
+
+def execute_targeted_action(room, actor, card, target):
+    atype = card["actionType"]
+    if atype == "second_chance":
+        target["hasSecondChance"] = True
+        target["secondChanceCard"] = card
+        add_log(room, f"❤️ {actor['name']} ادّى كارت الفرصة التانية لـ {target['name']}.")
+        push_event(
+            room,
+            "second_chance",
+            cardKey="act_second_chance",
+            audioKey="act_second_chance",
+            callName=target["name"],
+            title=f"فرصة تانية لـ {target['name']}!",
+            subtitle=f"{actor['name']} ادّاله كارت القلب",
+            speech=f"فرصة تانية لـ {target['name']}!",
+        )
+        return
+
+    if atype == "freeze":
+        room["discard"].append(card)
+        target["status"] = "frozen"
+        pts = calc_round_score(target)["total"]
+        add_log(room, f"❄️ {actor['name']} جمّد {target['name']} (خرج بـ {pts} نقطة).")
+        push_event(
+            room,
+            "freeze",
+            cardKey="act_freeze",
+            audioKey="ev_freeze",
+            callName=target["name"],
+            title=f"{target['name']} اتجمّد!",
+            subtitle=f"خرج من الجولة بـ {pts} نقطة",
+            speech=f"{target['name']} اتجمّد!",
+        )
+        return
+
+    if atype == "flip_three":
+        room["discard"].append(card)
+        add_log(room, f"⚔️ {actor['name']} لعب Flip Three على {target['name']}!")
+        push_event(
+            room,
+            "flip_three",
+            cardKey="act_flip_three",
+            audioKey="act_flip_three",
+            callName=target["name"],
+            title=f"تلات سيوف على {target['name']}!",
+            subtitle="مجبر يسحب 3 كروت ورا بعض!",
+            speech=f"تلات سيوف على {target['name']}!",
+        )
+        queued = []
+        for _ in range(3):
+            if target["status"] != "active":
+                break
+            c = draw_card(room)
+            if not c:
+                break
+            if c["type"] == "action" and c["actionType"] in ("freeze", "flip_three"):
+                queued.append((target["id"], c))
+                add_log(room, f"⏳ طلع كارت {c['label']} لـ {target['name']} أثناء Flip Three (هيتنفذ بعد التلات كروت).")
+                continue
+            paused = apply_drawn_card(room, target, c, silent_deal=False)
+            if paused:
+                room["queuedActions"].extend(queued)
+                return
+            if target["status"] == "flip7":
+                return
+        room["queuedActions"].extend(queued)
+
+
+def continue_flow(room):
+    while True:
+        if room["pendingAction"]:
+            room["version"] += 1
+            schedule_bot_if_needed(room)
+            return
+
+        if is_round_over(room):
+            finish_round(room)
+            return
+
+        if room["queuedActions"]:
+            actor_id, act_card = room["queuedActions"].pop(0)
+            actor = next((p for p in room["players"] if p["id"] == actor_id), room["players"][0])
+            paused = apply_drawn_card(room, actor, act_card, silent_deal=False)
+            if paused:
+                room["version"] += 1
+                schedule_bot_if_needed(room)
+                return
+            continue
+
+        if room["phase"] == "dealing":
+            if room["dealQueue"]:
+                idx = room["dealQueue"].pop(0)
+                player = room["players"][idx]
+                if player["status"] != "active":
+                    continue
+                room["currentPlayerIndex"] = idx
+                card = draw_card(room)
+                if not card:
+                    finish_round(room)
+                    return
+                paused = apply_drawn_card(room, player, card, silent_deal=True)
+                if paused:
+                    room["version"] += 1
+                    schedule_bot_if_needed(room)
+                    return
+                continue
+            else:
+                room["phase"] = "playing"
+                room["currentPlayerIndex"] = find_next_active(room, room["dealerIndex"] - 1)
+                if room["currentPlayerIndex"] == -1:
+                    finish_round(room)
+                    return
+                curr = room["players"][room["currentPlayerIndex"]]
+                room["liveMessage"] = f"دور {curr['name']}: اسحب كارت (Hit) أو اقف (Stay)."
+                room["version"] += 1
+                schedule_bot_if_needed(room)
+                return
+
+        if room["phase"] == "playing":
+            curr = room["players"][room["currentPlayerIndex"]]
+            if curr["status"] != "active":
+                nxt = find_next_active(room, room["currentPlayerIndex"])
+                if nxt == -1:
+                    finish_round(room)
+                    return
+                room["currentPlayerIndex"] = nxt
+                curr = room["players"][nxt]
+            room["liveMessage"] = f"دور {curr['name']}: اسحب كارت (Hit) أو اقف (Stay)."
+            room["version"] += 1
+            schedule_bot_if_needed(room)
+            return
+        return
+
+
+def schedule_bot_if_needed(room):
+    code = room["code"]
+    if room["pendingAction"]:
+        actor = next((p for p in room["players"] if p["id"] == room["pendingAction"]["actorId"]), None)
+        if actor and actor["isBot"]:
+            threading.Timer(1.3, run_bot_step, args=(code,)).start()
+    elif room["phase"] == "playing":
+        curr = room["players"][room["currentPlayerIndex"]]
+        if curr["isBot"] and curr["status"] == "active":
+            threading.Timer(1.5, run_bot_step, args=(code,)).start()
+
+
+def run_bot_step(room_code):
+    with ROOMS_LOCK:
+        room = ROOMS.get(room_code)
+        if not room:
+            return
+        if room["pendingAction"]:
+            pa = room["pendingAction"]
+            actor = next((p for p in room["players"] if p["id"] == pa["actorId"]), None)
+            if not actor or not actor["isBot"]:
+                return
+            eligible = [p for p in room["players"] if p["id"] in pa["eligibleIds"]]
+            others = [p for p in eligible if p["id"] != actor["id"]]
+            atype = pa["card"]["actionType"]
+            if atype == "second_chance":
+                target = min(others or eligible, key=lambda p: p["totalScore"])
+            elif atype == "freeze":
+                target = max(others or eligible, key=lambda p: p["totalScore"] + calc_round_score(p)["total"])
+            else:
+                target = max(others or eligible, key=lambda p: len(p["numbers"]))
+            room["pendingAction"] = None
+            execute_targeted_action(room, actor, pa["card"], target)
+            if room["phase"] == "playing" and not room["pendingAction"] and not room["queuedActions"]:
+                room["currentPlayerIndex"] = find_next_active(room, room["currentPlayerIndex"])
+            continue_flow(room)
+            return
+
+        if room["phase"] == "playing":
+            bot = room["players"][room["currentPlayerIndex"]]
+            if not bot["isBot"] or bot["status"] != "active":
+                return
+            sc = calc_round_score(bot)["total"]
+            owned = {c["value"] for c in bot["numbers"]}
+            pool = room["deck"] or room["discard"]
+            risk = 0 if (bot["hasSecondChance"] or not pool or not owned) else round(
+                100 * sum(1 for c in pool if c["type"] == "number" and c["value"] in owned) / len(pool)
+            )
+            should_hit = True
+            if not bot["hasSecondChance"]:
+                if (sc >= 28 and risk >= 24) or (sc >= 20 and risk >= 32) or (bot["totalScore"] + sc >= room["targetScore"] and sc >= 15):
+                    should_hit = False
+            if should_hit:
+                card = draw_card(room)
+                if not card:
+                    finish_round(room)
+                    return
+                paused = apply_drawn_card(room, bot, card, silent_deal=False)
+                if not paused and not is_round_over(room):
+                    room["currentPlayerIndex"] = find_next_active(room, room["currentPlayerIndex"])
+                continue_flow(room)
+            else:
+                bot["status"] = "stayed"
+                add_log(room, f"{bot['name']} وقف وضمّن {sc} نقطة.")
+                if is_round_over(room):
+                    finish_round(room)
+                else:
+                    room["currentPlayerIndex"] = find_next_active(room, room["currentPlayerIndex"])
+                    continue_flow(room)
+
+
+def serialize_room(room):
+    players_out = []
+    for p in room["players"]:
+        sc = calc_round_score(p)
+        owned = {c["value"] for c in p["numbers"]}
+        pool = room["deck"] or room["discard"]
+        risk = 0 if (p["hasSecondChance"] or not pool or not owned) else round(
+            100 * sum(1 for c in pool if c["type"] == "number" and c["value"] in owned) / len(pool)
+        )
+        players_out.append({
+            "id": p["id"],
+            "name": p["name"],
+            "isBot": p["isBot"],
+            "isHost": p["id"] == room["hostId"],
+            "totalScore": p["totalScore"],
+            "numbers": p["numbers"],
+            "modifiers": p["modifiers"],
+            "hasSecondChance": p["hasSecondChance"],
+            "secondChanceCard": p["secondChanceCard"],
+            "status": p["status"],
+            "lastCardId": p["lastCardId"],
+            "roundScore": sc,
+            "bustRisk": risk,
+        })
+    return {
+        "code": room["code"],
+        "roomName": room["roomName"],
+        "hostId": room["hostId"],
+        "targetScore": room["targetScore"],
+        "maxPlayers": room["maxPlayers"],
+        "phase": room["phase"],
+        "round": room["round"],
+        "dealerIndex": room["dealerIndex"],
+        "currentPlayerIndex": room["currentPlayerIndex"],
+        "deckCount": len(room["deck"]),
+        "discardCount": len(room["discard"]),
+        "players": players_out,
+        "pendingAction": room["pendingAction"],
+        "logs": room["logs"],
+        "events": room["events"],
+        "liveMessage": room["liveMessage"],
+        "lastRoundSummary": room["lastRoundSummary"],
+        "championName": room.get("championName"),
+        "version": room["version"],
+        "lanUrl": f"http://{get_lan_ip()}:{PORT}",
+    }
+
+
+class Flip7Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            with open(INDEX_PATH, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if parsed.path.startswith("/audio/"):
+            fname = os.path.basename(unquote(parsed.path))
+            fpath = os.path.join(AUDIO_DIR, fname)
+            if os.path.isfile(fpath) and fname.endswith(".mp3"):
+                with open(fpath, "rb") as f:
+                    data = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_json({"error": "Audio not found"}, 404)
+            return
+
+        if parsed.path == "/api/health":
+            self.send_json({"ok": True, "rooms": len(ROOMS)})
+            return
+
+        if parsed.path == "/api/info":
+            host_hdr = self.headers.get("Host", "")
+            proto = self.headers.get("X-Forwarded-Proto", "http")
+            if host_hdr and not host_hdr.startswith(("127.0.0.1", "localhost")):
+                url = f"{proto}://{host_hdr}"
+            else:
+                url = f"http://{get_lan_ip()}:{PORT}"
+            self.send_json({"lanUrl": url, "port": PORT})
+            return
+
+        if parsed.path == "/api/state":
+            qs = parse_qs(parsed.query)
+            code = (qs.get("room", [""])[0]).strip().upper()
+            pid = (qs.get("player", [""])[0]).strip()
+            with ROOMS_LOCK:
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"closed": True})
+                    return
+                if pid and not any(p["id"] == pid for p in room["players"]):
+                    self.send_json({"kicked": True})
+                    return
+                self.send_json(serialize_room(room))
+            return
+
+        self.send_json({"error": "Not found"}, 404)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        try:
+            body = self.read_json()
+        except Exception:
+            self.send_json({"error": "Invalid JSON"}, 400)
+            return
+
+        with ROOMS_LOCK:
+            if parsed.path == "/api/create":
+                player_name = (body.get("playerName") or "المضيف").strip()[:18] or "المضيف"
+                room_name = (body.get("roomName") or "سهرة Flip 7").strip()[:28] or "سهرة Flip 7"
+                target_score = int(body.get("targetScore") or 200)
+                max_players = max(2, min(18, int(body.get("maxPlayers") or 6)))
+
+                code = str(random.randint(1000, 9999))
+                while code in ROOMS:
+                    code = str(random.randint(1000, 9999))
+
+                host_id = "p1"
+                room = {
+                    "code": code,
+                    "roomName": room_name,
+                    "hostId": host_id,
+                    "targetScore": target_score,
+                    "maxPlayers": max_players,
+                    "phase": "waiting",
+                    "round": 1,
+                    "dealerIndex": 0,
+                    "currentPlayerIndex": 0,
+                    "deck": [],
+                    "discard": [],
+                    "players": [{
+                        "id": host_id,
+                        "name": player_name,
+                        "isBot": False,
+                        "totalScore": 0,
+                        "numbers": [],
+                        "modifiers": [],
+                        "hasSecondChance": False,
+                        "secondChanceCard": None,
+                        "status": "active",
+                        "lastCardId": None,
+                    }],
+                    "pendingAction": None,
+                    "dealQueue": [],
+                    "queuedActions": [],
+                    "logs": [f"تم إنشاء الروم {code} بواسطة {player_name}."],
+                    "events": [],
+                    "nextEventId": 0,
+                    "liveMessage": "في انتظار دخول صحابك للروم...",
+                    "lastRoundSummary": None,
+                    "championName": None,
+                    "version": 1,
+                    "nextPid": 2,
+                }
+                ROOMS[code] = room
+                self.send_json({"playerId": host_id, "room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/join":
+                code = str(body.get("roomCode") or "").strip().upper()
+                player_name = (body.get("playerName") or "لاعب").strip()[:18] or "لاعب"
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "كود الروم غلط أو مش موجود."}, 404)
+                    return
+                if room["phase"] != "waiting":
+                    self.send_json({"error": "الجيم بدأ بالفعل في الروم دي."}, 400)
+                    return
+                if len(room["players"]) >= room["maxPlayers"]:
+                    self.send_json({"error": "الروم اكتملت بالعدد الأقصى للاعبين."}, 400)
+                    return
+
+                pid = f"p{room['nextPid']}"
+                room["nextPid"] += 1
+                room["players"].append({
+                    "id": pid,
+                    "name": player_name,
+                    "isBot": False,
+                    "totalScore": 0,
+                    "numbers": [],
+                    "modifiers": [],
+                    "hasSecondChance": False,
+                    "secondChanceCard": None,
+                    "status": "active",
+                    "lastCardId": None,
+                })
+                add_log(room, f"انضم {player_name} للروم.")
+                room["version"] += 1
+                self.send_json({"playerId": pid, "room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/add_bot":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                room = ROOMS.get(code)
+                if not room or room["hostId"] != pid or room["phase"] != "waiting":
+                    self.send_json({"error": "غير مسموح."}, 403)
+                    return
+                if len(room["players"]) >= room["maxPlayers"]:
+                    self.send_json({"error": "الروم ممتلئة."}, 400)
+                    return
+                bid = f"p{room['nextPid']}"
+                room["nextPid"] += 1
+                bot_num = sum(1 for p in room["players"] if p["isBot"]) + 1
+                room["players"].append({
+                    "id": bid,
+                    "name": f"بوت {bot_num}",
+                    "isBot": True,
+                    "totalScore": 0,
+                    "numbers": [],
+                    "modifiers": [],
+                    "hasSecondChance": False,
+                    "secondChanceCard": None,
+                    "status": "active",
+                    "lastCardId": None,
+                })
+                room["version"] += 1
+                self.send_json({"room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/kick":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                target_id = body.get("targetId")
+                room = ROOMS.get(code)
+                if not room or room["hostId"] != pid:
+                    self.send_json({"error": "المضيف بس اللي يقدر يشيل حد."}, 403)
+                    return
+                if target_id == room["hostId"]:
+                    self.send_json({"error": "ماينفعش تشيل نفسك."}, 400)
+                    return
+                idx = next((i for i, p in enumerate(room["players"]) if p["id"] == target_id), -1)
+                if idx == -1:
+                    self.send_json({"error": "اللاعب مش موجود."}, 404)
+                    return
+
+                target = room["players"][idx]
+                room["discard"].extend(target["numbers"])
+                room["discard"].extend(target["modifiers"])
+                if target["secondChanceCard"]:
+                    room["discard"].append(target["secondChanceCard"])
+                if room["pendingAction"] and room["pendingAction"]["actorId"] == target_id:
+                    room["pendingAction"] = None
+                room["queuedActions"] = [qa for qa in room["queuedActions"] if qa[0] != target_id]
+
+                was_current = (idx == room["currentPlayerIndex"])
+                room["players"].pop(idx)
+                add_log(room, f"🚫 تم إزالة {target['name']} من الروم بواسطة المضيف.")
+
+                if room["players"]:
+                    if room["dealerIndex"] >= len(room["players"]):
+                        room["dealerIndex"] = 0
+                    elif idx < room["dealerIndex"]:
+                        room["dealerIndex"] -= 1
+
+                    if room["phase"] != "waiting":
+                        if idx < room["currentPlayerIndex"]:
+                            room["currentPlayerIndex"] -= 1
+                        if room["currentPlayerIndex"] >= len(room["players"]):
+                            room["currentPlayerIndex"] = 0
+                        if len(room["players"]) < 2 and room["phase"] == "playing":
+                            finish_round(room)
+                        elif was_current and room["phase"] == "playing":
+                            if is_round_over(room):
+                                finish_round(room)
+                            else:
+                                nxt = find_next_active(room, room["currentPlayerIndex"] - 1)
+                                if nxt == -1:
+                                    finish_round(room)
+                                else:
+                                    room["currentPlayerIndex"] = nxt
+                                    continue_flow(room)
+                        elif room["phase"] == "playing" and is_round_over(room):
+                            finish_round(room)
+
+                room["version"] += 1
+                self.send_json({"room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/close_room":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                room = ROOMS.get(code)
+                if not room or room["hostId"] != pid:
+                    self.send_json({"error": "المضيف بس اللي يقدر يقفل الروم."}, 403)
+                    return
+                del ROOMS[code]
+                self.send_json({"closed": True})
+                return
+
+            if parsed.path == "/api/leave":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"left": True})
+                    return
+                if room["hostId"] == pid:
+                    del ROOMS[code]
+                    self.send_json({"left": True, "closed": True})
+                    return
+                idx = next((i for i, p in enumerate(room["players"]) if p["id"] == pid), -1)
+                if idx != -1:
+                    target = room["players"][idx]
+                    room["discard"].extend(target["numbers"])
+                    room["discard"].extend(target["modifiers"])
+                    if target["secondChanceCard"]:
+                        room["discard"].append(target["secondChanceCard"])
+                    if room["pendingAction"] and room["pendingAction"]["actorId"] == pid:
+                        room["pendingAction"] = None
+                    room["queuedActions"] = [qa for qa in room["queuedActions"] if qa[0] != pid]
+                    was_current = (idx == room["currentPlayerIndex"])
+                    room["players"].pop(idx)
+                    add_log(room, f"🚪 {target['name']} غادر الروم.")
+                    if room["players"]:
+                        if room["dealerIndex"] >= len(room["players"]):
+                            room["dealerIndex"] = 0
+                        elif idx < room["dealerIndex"]:
+                            room["dealerIndex"] -= 1
+                        if room["phase"] != "waiting":
+                            if idx < room["currentPlayerIndex"]:
+                                room["currentPlayerIndex"] -= 1
+                            if room["currentPlayerIndex"] >= len(room["players"]):
+                                room["currentPlayerIndex"] = 0
+                            if len(room["players"]) < 2 and room["phase"] == "playing":
+                                finish_round(room)
+                            elif was_current and room["phase"] == "playing":
+                                if is_round_over(room):
+                                    finish_round(room)
+                                else:
+                                    nxt = find_next_active(room, room["currentPlayerIndex"] - 1)
+                                    if nxt == -1:
+                                        finish_round(room)
+                                    else:
+                                        room["currentPlayerIndex"] = nxt
+                                        continue_flow(room)
+                            elif room["phase"] == "playing" and is_round_over(room):
+                                finish_round(room)
+                    room["version"] += 1
+                self.send_json({"left": True})
+                return
+
+            if parsed.path == "/api/start":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                room = ROOMS.get(code)
+                if not room or room["hostId"] != pid:
+                    self.send_json({"error": "المضيف بس اللي يقدر يبدأ الجيم."}, 403)
+                    return
+                if len(room["players"]) < 2:
+                    self.send_json({"error": "لازم على الأقل لاعبين عشان تبدأوا."}, 400)
+                    return
+                room["deck"] = create_official_deck()
+                room["discard"] = []
+                room["round"] = 1
+                room["dealerIndex"] = 0
+                for p in room["players"]:
+                    p["totalScore"] = 0
+                start_round(room)
+                self.send_json({"room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/action":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                act = body.get("action")
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "الروم مش موجودة."}, 404)
+                    return
+
+                if act == "next_round":
+                    if room["hostId"] != pid or room["phase"] != "round_end":
+                        self.send_json({"error": "المضيف بس اللي يقدر يبدأ الجولة الجاية."}, 403)
+                        return
+                    room["round"] += 1
+                    room["dealerIndex"] = (room["dealerIndex"] + 1) % len(room["players"])
+                    start_round(room)
+                    self.send_json({"room": serialize_room(room)})
+                    return
+
+                if act == "rematch":
+                    if room["hostId"] != pid or room["phase"] != "game_over":
+                        self.send_json({"error": "المضيف بس اللي يقدر يبدأ جيم جديد."}, 403)
+                        return
+                    room["deck"] = create_official_deck()
+                    room["discard"] = []
+                    room["round"] = 1
+                    room["dealerIndex"] = 0
+                    for p in room["players"]:
+                        p["totalScore"] = 0
+                    start_round(room)
+                    self.send_json({"room": serialize_room(room)})
+                    return
+
+                if act == "choose_target":
+                    pa = room["pendingAction"]
+                    if not pa or pa["actorId"] != pid:
+                        self.send_json({"error": "مش دورك تختار."}, 403)
+                        return
+                    target_id = body.get("targetId")
+                    if target_id not in pa["eligibleIds"]:
+                        self.send_json({"error": "لاعب غير متاح."}, 400)
+                        return
+                    actor = next(p for p in room["players"] if p["id"] == pid)
+                    target = next(p for p in room["players"] if p["id"] == target_id)
+                    room["pendingAction"] = None
+                    execute_targeted_action(room, actor, pa["card"], target)
+                    if room["phase"] == "playing" and not room["pendingAction"] and not room["queuedActions"] and not is_round_over(room):
+                        room["currentPlayerIndex"] = find_next_active(room, room["currentPlayerIndex"])
+                    continue_flow(room)
+                    self.send_json({"room": serialize_room(room)})
+                    return
+
+                if room["phase"] != "playing" or room["pendingAction"]:
+                    self.send_json({"error": "استنى شوية، فيه حركة بتتنفذ."}, 400)
+                    return
+
+                curr = room["players"][room["currentPlayerIndex"]]
+                if curr["id"] != pid:
+                    self.send_json({"error": "مش دورك دلوقتي!"}, 403)
+                    return
+
+                if act == "hit":
+                    card = draw_card(room)
+                    if not card:
+                        finish_round(room)
+                    else:
+                        paused = apply_drawn_card(room, curr, card, silent_deal=False)
+                        if not paused and not is_round_over(room):
+                            room["currentPlayerIndex"] = find_next_active(room, room["currentPlayerIndex"])
+                        continue_flow(room)
+                    self.send_json({"room": serialize_room(room)})
+                    return
+
+                if act == "stay":
+                    sc = calc_round_score(curr)["total"]
+                    curr["status"] = "stayed"
+                    add_log(room, f"{curr['name']} وقف وضمّن {sc} نقطة.")
+                    if is_round_over(room):
+                        finish_round(room)
+                    else:
+                        room["currentPlayerIndex"] = find_next_active(room, room["currentPlayerIndex"])
+                        continue_flow(room)
+                    self.send_json({"room": serialize_room(room)})
+                    return
+
+                self.send_json({"error": "أمر غير معروف."}, 400)
+                return
+
+        self.send_json({"error": "Not found"}, 404)
+
+
+def main():
+    lan_ip = get_lan_ip()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Flip7Handler)
+    print("=" * 56)
+    print("  Flip 7 v2 — Skrew Animations + Voice Announcer!")
+    print("=" * 56)
+    print(f"  Server URL: http://{lan_ip}:{PORT}")
+    print("  Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer stopped.")
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
