@@ -38,7 +38,7 @@ def render_admin_html(key):
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>لوحة متابعة Flip 7</title>
+  <title>لوحة متابعة 7MOMEN</title>
   <style>
     * {{ box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; }}
     body {{ margin: 0; min-height: 100vh; background: #07191b; color: #f8fafc; padding: 16px; }}
@@ -60,7 +60,7 @@ def render_admin_html(key):
 </head>
 <body>
   <div class="wrap">
-    <h1>📊 لوحة متابعة لعبة مؤمن (Flip 7)</h1>
+    <h1>📊 لوحة متابعة لعبة 7MOMEN</h1>
     <p class="sub">تحديث تلقائي كل 5 ثواني • بداية تشغيل السيرفر: <span id="started">—</span></p>
     <div class="grid">
       <div class="kpi"><div class="num" id="k-online">0</div><div class="lbl">فاتحين دلوقتي</div></div>
@@ -350,16 +350,16 @@ def apply_drawn_card(room, player, card, silent_deal=False):
             add_log(room, f"{player['name']} سحب رقم {card['value']}.")
             if len(player["numbers"]) >= 7:
                 player["status"] = "flip7"
-                add_log(room, f"🔥 {player['name']} عمل FLIP 7! (+15 بونص ونهاية الجولة فوراً)")
+                add_log(room, f"🔥 {player['name']} عمل 7MOMEN! (+15 بونص ونهاية الجولة فوراً)")
                 push_event(
                     room,
                     "flip7",
                     cardKey=card["key"],
                     audioKey="ev_flip7",
                     callName=player["name"],
-                    title=f"FLIP 7! {player['name']} قفّل الجولة!",
+                    title=f"7MOMEN! {player['name']} قفّل الجولة!",
                     subtitle="جمع 7 أرقام مختلفة وكسب +15 نقطة بونص",
-                    speech=f"فليب سيفن! {player['name']} قفّل الجولة!",
+                    speech=f"سيفن مؤمن! {player['name']} قفّل الجولة!",
                 )
             elif not silent_deal:
                 push_event(
@@ -876,7 +876,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
         with ROOMS_LOCK:
             if parsed.path == "/api/create":
                 player_name = (body.get("playerName") or "المضيف").strip()[:18] or "المضيف"
-                room_name = (body.get("roomName") or "سهرة Flip 7").strip()[:28] or "سهرة Flip 7"
+                room_name = (body.get("roomName") or "سهرة 7MOMEN").strip()[:28] or "سهرة 7MOMEN"
                 target_score = int(body.get("targetScore") or 200)
                 max_players = max(2, min(18, int(body.get("maxPlayers") or 6)))
 
@@ -1258,7 +1258,7 @@ def main():
     lan_ip = get_lan_ip()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Flip7Handler)
     print("=" * 56)
-    print("  Flip 7 v2 — Skrew Animations + Voice Announcer!")
+    print("  7MOMEN — Skrew Animations + Voice Announcer!")
     print("=" * 56)
     print(f"  Server URL: http://{lan_ip}:{PORT}")
     print("  Ctrl+C to stop.")
