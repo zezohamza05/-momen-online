@@ -721,6 +721,7 @@ def serialize_room(room):
         "pendingAction": room["pendingAction"],
         "logs": room["logs"],
         "events": room["events"],
+        "chat": room.get("chat", []),
         "liveMessage": room["liveMessage"],
         "lastRoundSummary": room["lastRoundSummary"],
         "championName": room.get("championName"),
@@ -914,6 +915,8 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     "logs": [f"تم إنشاء الروم {code} بواسطة {player_name}."],
                     "events": [],
                     "nextEventId": 0,
+                    "chat": [],
+                    "nextChatId": 0,
                     "liveMessage": "في انتظار دخول صحابك للروم...",
                     "lastRoundSummary": None,
                     "championName": None,
@@ -1109,6 +1112,33 @@ class Flip7Handler(BaseHTTPRequestHandler):
                                 finish_round(room)
                     room["version"] += 1
                 self.send_json({"left": True})
+                return
+
+            if parsed.path == "/api/chat":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                text = str(body.get("text") or "").strip()[:240]
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "الروم مش موجودة."}, 404)
+                    return
+                sender = next((p for p in room["players"] if p["id"] == pid), None)
+                if not sender or not text:
+                    self.send_json({"error": "رسالة غير صالحة."}, 400)
+                    return
+                room["nextChatId"] = room.get("nextChatId", 0) + 1
+                msg = {
+                    "id": room["nextChatId"],
+                    "senderId": sender["id"],
+                    "senderName": sender["name"],
+                    "text": text,
+                    "time": datetime.now(CAIRO_TZ).strftime("%I:%M %p"),
+                }
+                room.setdefault("chat", []).append(msg)
+                if len(room["chat"]) > 80:
+                    room["chat"] = room["chat"][-80:]
+                room["version"] += 1
+                self.send_json({"room": serialize_room(room)})
                 return
 
             if parsed.path == "/api/start":
