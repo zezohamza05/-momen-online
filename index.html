@@ -2228,6 +2228,7 @@ const QR = (() => {
 
   const voice = {
     joined: false,
+    joining: false,
     muted: false,
     deafened: false,
     localStream: null,
@@ -2373,7 +2374,7 @@ const QR = (() => {
       const a = Math.abs(samples[i]);
       if (a > maxAmp) maxAmp = a;
     }
-    if (maxAmp < 0.015) return;
+    if (maxAmp < 0.005) return;
 
     voice.speaking[session.playerId] = Date.now() + 850;
     renderVoiceUI();
@@ -2442,6 +2443,7 @@ const QR = (() => {
       if (typeof data.latestId === 'number' && data.latestId > voice.lastChunkId) {
         voice.lastChunkId = data.latestId;
       }
+      if (voice.audioCtx && voice.audioCtx.state === 'suspended') { voice.audioCtx.resume().catch(() => {}); }
       const chunks = data.chunks || [];
       for (const c of chunks) {
         if (c.id > voice.lastChunkId) voice.lastChunkId = c.id;
@@ -2455,17 +2457,22 @@ const QR = (() => {
   }
 
   async function joinVoiceChat() {
-    if (!session.roomCode || !session.playerId) return;
+    if (!session.roomCode || !session.playerId || voice.joining) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showToast('المايك بيشتغل على رابط الموقع الآمن (HTTPS) بس 🎙️');
       return;
     }
+    voice.joining = true;
     // Unlock AudioContext immediately inside tap gesture
     const ctx = ensureVoiceCtx();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
+      // CRITICAL for iOS Safari & Desktop Chrome: resume AudioContext AGAIN after getUserMedia resolves!
+      if (ctx && ctx.state !== 'running') {
+        try { await ctx.resume(); } catch (e) {}
+      }
       voice.localStream = stream;
       voice.joined = true;
       voice.muted = false;
@@ -2475,9 +2482,10 @@ const QR = (() => {
 
       // Downsample mic input to 8kHz mono and send compact mu-law chunks
       const micSource = ctx.createMediaStreamSource(stream);
-      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const processor = ctx.createScriptProcessor(2048, 1, 1);
       const silentGain = ctx.createGain();
-      silentGain.gain.value = 0; // Prevents hearing your own echo
+      // CRITICAL for iOS Safari: non-zero tiny gain prevents WebKit from suspending onaudioprocess!
+      silentGain.gain.value = 0.0001;
 
       const ratio = ctx.sampleRate / TARGET_SR;
       processor.onaudioprocess = ev => {
@@ -2522,7 +2530,11 @@ const QR = (() => {
       if (voice.uiTimer) clearInterval(voice.uiTimer);
       voice.uiTimer = setInterval(renderVoiceUI, 450);
     } catch (e) {
-      showToast('اسمح للمتصفح بالمايك عشان تتكلم مع صحابك 🎙️');
+      console.error('Voice join error:', e);
+      leaveVoiceChat(true);
+      showToast('تعذر فتح المايك: ' + (e && e.message ? e.message : 'اسمح للمتصفح بالمايك 🎙️'));
+    } finally {
+      voice.joining = false;
     }
   }
 
