@@ -757,7 +757,7 @@
   <button id="btn-voice-spk" class="voice-fab voice-fab-mini hidden" title="كتم/فتح سماع الروم">🔊</button>
   <button id="btn-voice-mic" class="voice-fab" title="فتح المايك والكلام مع الروم">🎙️</button>
 </div>
-<div id="voice-audios" style="display:none;"></div>
+<div id="voice-audios" style="position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;"></div>
 
 <!-- FLOATING CHAT BUTTON & DRAWER -->
 <button id="chat-fab" class="hidden" title="شات الروم">
@@ -2220,13 +2220,29 @@ const QR = (() => {
     inp.focus();
   });
 
-  // ==================== PUBG-STYLE WEBRTC VOICE CHAT ====================
+  // ==================== PRIVATE ROOM WEBRTC VOICE CHAT ====================
   const RTC_CFG = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' }
-    ]
+      { urls: 'stun:stun2.l.google.com:19302' },
+      {
+        urls: 'turn:openrelay.metered.ca:80',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+        username: 'openrelayproject',
+        credential: 'openrelayproject'
+      }
+    ],
+    iceCandidatePoolSize: 4
   };
   const voice = {
     joined: false,
@@ -2234,7 +2250,10 @@ const QR = (() => {
     deafened: false,
     localStream: null,
     pcs: {},         // peerId -> RTCPeerConnection
+    pendingIce: {},  // peerId -> [RTCIceCandidateInit]
+    peerState: {},   // peerId -> 'connecting' | 'connected'
     audios: {},      // peerId -> HTMLAudioElement
+    gains: {},       // peerId -> GainNode
     analysers: {},   // peerId -> {analyser, data}
     speaking: {},    // peerId -> bool
     peers: [],       // [{id, name, muted}]
@@ -2244,11 +2263,35 @@ const QR = (() => {
     audioCtx: null
   };
 
+  function ensureVoiceAudioCtx() {
+    try {
+      if (!voice.audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) voice.audioCtx = new AC();
+      }
+      if (voice.audioCtx && voice.audioCtx.state === 'suspended') {
+        voice.audioCtx.resume().catch(() => {});
+      }
+    } catch (e) {}
+    return voice.audioCtx;
+  }
+
   function renderVoiceUI() {
     const micBtn = document.getElementById('btn-voice-mic');
     const spkBtn = document.getElementById('btn-voice-spk');
     const leaveBtn = document.getElementById('btn-voice-leave');
     const bar = document.getElementById('voice-bar');
+
+    // Never show voice bar when not inside an active room
+    if (!session.roomCode) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+      spkBtn.classList.add('hidden');
+      leaveBtn.classList.add('hidden');
+      micBtn.classList.remove('live', 'muted');
+      micBtn.textContent = '🎙️';
+      return;
+    }
 
     if (voice.joined) {
       spkBtn.classList.remove('hidden');
@@ -2271,25 +2314,31 @@ const QR = (() => {
       bar.classList.remove('hidden');
       bar.innerHTML = `<span style="color:#34d399;">🎙️ الصوت:</span>` + voice.peers.map(p => {
         const isSpk = !p.muted && !!voice.speaking[p.id];
-        return `<span class="vp-chip ${isSpk ? 'speaking' : ''} ${p.muted ? 'muted-chip' : ''}">${p.muted ? '🔇' : '🟢'} ${esc(p.name)}</span>`;
+        const st = (p.id !== session.playerId && voice.joined) ? voice.peerState[p.id] : 'connected';
+        const icon = p.muted ? '🔇' : (st === 'connecting' ? '⏳' : '🟢');
+        return `<span class="vp-chip ${isSpk ? 'speaking' : ''} ${p.muted ? 'muted-chip' : ''}">${icon} ${esc(p.name)}</span>`;
       }).join('');
     } else {
       bar.classList.add('hidden');
+      bar.innerHTML = '';
     }
   }
 
-  function attachAnalyser(peerId, stream) {
+  function attachAnalyser(peerId, stream, playToSpeakers = false) {
     try {
-      if (!voice.audioCtx) {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (!AC) return;
-        voice.audioCtx = new AC();
-      }
-      if (voice.audioCtx.state === 'suspended') voice.audioCtx.resume().catch(() => {});
-      const src = voice.audioCtx.createMediaStreamSource(stream);
-      const analyser = voice.audioCtx.createAnalyser();
+      const ctx = ensureVoiceAudioCtx();
+      if (!ctx) return;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
+      if (playToSpeakers) {
+        const gain = ctx.createGain();
+        gain.gain.value = voice.deafened ? 0 : 1;
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        voice.gains[peerId] = gain;
+      }
       voice.analysers[peerId] = { analyser, data: new Uint8Array(analyser.frequencyBinCount) };
     } catch (e) {}
   }
@@ -2303,7 +2352,7 @@ const QR = (() => {
         let sum = 0;
         for (let i = 0; i < item.data.length; i++) sum += item.data[i];
         const avg = sum / item.data.length;
-        const isNow = avg > 16;
+        const isNow = avg > 14;
         if (!!voice.speaking[pid] !== isNow) {
           voice.speaking[pid] = isNow;
           changed = true;
@@ -2322,6 +2371,12 @@ const QR = (() => {
       try { voice.audios[peerId].srcObject = null; voice.audios[peerId].remove(); } catch (e) {}
       delete voice.audios[peerId];
     }
+    if (voice.gains[peerId]) {
+      try { voice.gains[peerId].disconnect(); } catch (e) {}
+      delete voice.gains[peerId];
+    }
+    delete voice.pendingIce[peerId];
+    delete voice.peerState[peerId];
     delete voice.analysers[peerId];
     delete voice.speaking[peerId];
   }
@@ -2341,10 +2396,23 @@ const QR = (() => {
     }).catch(() => {});
   }
 
+  async function flushPendingIce(peerId) {
+    const pc = voice.pcs[peerId];
+    const q = voice.pendingIce[peerId];
+    if (!pc || !pc.remoteDescription || !q || !q.length) return;
+    voice.pendingIce[peerId] = [];
+    for (const cand of q) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (e) {}
+    }
+  }
+
   function createPeerConnection(peerId) {
     closePeer(peerId);
     const pc = new RTCPeerConnection(RTC_CFG);
     voice.pcs[peerId] = pc;
+    voice.pendingIce[peerId] = [];
+    voice.peerState[peerId] = 'connecting';
+    renderVoiceUI();
 
     if (voice.localStream) {
       voice.localStream.getTracks().forEach(track => pc.addTrack(track, voice.localStream));
@@ -2357,47 +2425,78 @@ const QR = (() => {
     };
 
     pc.ontrack = ev => {
-      const stream = ev.streams && ev.streams[0];
-      if (!stream) return;
+      const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
       let audio = voice.audios[peerId];
       if (!audio) {
         audio = document.createElement('audio');
         audio.autoplay = true;
         audio.playsInline = true;
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
+        audio.volume = 1.0;
         document.getElementById('voice-audios').appendChild(audio);
         voice.audios[peerId] = audio;
       }
       audio.srcObject = stream;
       audio.muted = voice.deafened;
-      audio.play().catch(() => {});
-      attachAnalyser(peerId, stream);
+      const p = audio.play();
+      if (p && p.catch) {
+        p.catch(() => {
+          // Fallback: play via unlocked WebAudio GainNode if <audio> autoplay was blocked
+          attachAnalyser(peerId, stream, true);
+        });
+      }
+      if (!voice.analysers[peerId]) {
+        attachAnalyser(peerId, stream, false);
+      }
+      voice.peerState[peerId] = 'connected';
+      renderVoiceUI();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const st = pc.iceConnectionState;
+      if (st === 'connected' || st === 'completed') {
+        voice.peerState[peerId] = 'connected';
+        renderVoiceUI();
+      } else if (st === 'failed') {
+        closePeer(peerId);
+        renderVoiceUI();
+      }
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (pc.connectionState === 'connected') {
+        voice.peerState[peerId] = 'connected';
+        renderVoiceUI();
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         closePeer(peerId);
+        renderVoiceUI();
       }
     };
     return pc;
   }
 
   async function syncVoicePeers(peers) {
+    if (!session.roomCode) {
+      voice.peers = [];
+      renderVoiceUI();
+      return;
+    }
     voice.peers = peers || [];
     renderVoiceUI();
     if (!voice.joined) return;
 
     const activeIds = new Set(voice.peers.map(p => p.id));
-    // Close departed peers
     for (const pid of Object.keys(voice.pcs)) {
       if (!activeIds.has(pid)) closePeer(pid);
     }
-    // Initiate WebRTC offer deterministically (higher playerId initiates)
+    // Deterministic initiator: higher playerId sends offer
     for (const p of voice.peers) {
       if (p.id === session.playerId) continue;
       if (!voice.pcs[p.id] && String(session.playerId) > String(p.id)) {
         try {
           const pc = createPeerConnection(p.id);
-          const offer = await pc.createOffer();
+          const offer = await pc.createOffer({ offerToReceiveAudio: true });
           await pc.setLocalDescription(offer);
           sendRtcSignal(p.id, 'offer', { type: offer.type, sdp: offer.sdp });
         } catch (e) {}
@@ -2406,6 +2505,11 @@ const QR = (() => {
   }
 
   function updateVoiceRoomState(peers) {
+    if (!session.roomCode) {
+      voice.peers = [];
+      renderVoiceUI();
+      return;
+    }
     voice.peers = peers || [];
     renderVoiceUI();
     if (voice.joined) syncVoicePeers(voice.peers);
@@ -2415,6 +2519,10 @@ const QR = (() => {
     if (!voice.joined || !session.roomCode || !session.playerId) return;
     try {
       const r = await fetch(`/api/voice/poll?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=${voice.lastSigId}`);
+      if (r.status === 404 || r.status === 403) {
+        leaveVoiceChat(true);
+        return;
+      }
       if (!r.ok) return;
       const data = await r.json();
       if (Array.isArray(data.voicePeers)) {
@@ -2428,6 +2536,7 @@ const QR = (() => {
           try {
             const pc = createPeerConnection(from);
             await pc.setRemoteDescription(new RTCSessionDescription(s.data));
+            await flushPendingIce(from);
             const ans = await pc.createAnswer();
             await pc.setLocalDescription(ans);
             sendRtcSignal(from, 'answer', { type: ans.type, sdp: ans.sdp });
@@ -2435,12 +2544,20 @@ const QR = (() => {
         } else if (s.kind === 'answer') {
           const pc = voice.pcs[from];
           if (pc && pc.signalingState === 'have-local-offer') {
-            try { await pc.setRemoteDescription(new RTCSessionDescription(s.data)); } catch (e) {}
+            try {
+              await pc.setRemoteDescription(new RTCSessionDescription(s.data));
+              await flushPendingIce(from);
+            } catch (e) {}
           }
         } else if (s.kind === 'ice') {
           const pc = voice.pcs[from];
           if (pc && s.data) {
-            try { await pc.addIceCandidate(new RTCIceCandidate(s.data)); } catch (e) {}
+            if (pc.remoteDescription) {
+              try { await pc.addIceCandidate(new RTCIceCandidate(s.data)); } catch (e) {}
+            } else {
+              voice.pendingIce[from] = voice.pendingIce[from] || [];
+              voice.pendingIce[from].push(s.data);
+            }
           }
         }
       }
@@ -2453,6 +2570,8 @@ const QR = (() => {
       showToast('المايك بيشتغل على رابط الموقع الآمن (HTTPS) بس 🎙️');
       return;
     }
+    // Unlock audio context right inside the user tap gesture
+    ensureVoiceAudioCtx();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -2462,7 +2581,7 @@ const QR = (() => {
       voice.muted = false;
       voice.deafened = false;
       voice.lastSigId = 0;
-      attachAnalyser(session.playerId, stream);
+      attachAnalyser(session.playerId, stream, false);
       startVoiceMeter();
 
       const data = await apiPost('/api/voice/join', {
@@ -2470,10 +2589,10 @@ const QR = (() => {
         playerId: session.playerId,
         muted: false
       });
-      showToast('🎙️ المايك شغال! تقدر تتكلم مع الروم دلوقتي');
+      showToast('🎙️ المايك شغال! جاري توصيل الصوت مع الروم...');
       if (data.voicePeers) await syncVoicePeers(data.voicePeers);
       if (voice.pollTimer) clearInterval(voice.pollTimer);
-      voice.pollTimer = setInterval(pollVoiceSignals, 1100);
+      voice.pollTimer = setInterval(pollVoiceSignals, 900);
       pollVoiceSignals();
     } catch (e) {
       showToast('اسمح للمتصفح بالمايك عشان تتكلم مع صحابك 🎙️');
@@ -2481,6 +2600,7 @@ const QR = (() => {
   }
 
   async function toggleMicMute() {
+    ensureVoiceAudioCtx();
     if (!voice.joined) {
       await joinVoiceChat();
       return;
@@ -2499,8 +2619,10 @@ const QR = (() => {
   }
 
   function toggleVoiceDeafen() {
+    ensureVoiceAudioCtx();
     voice.deafened = !voice.deafened;
     Object.values(voice.audios).forEach(a => { a.muted = voice.deafened; });
+    Object.values(voice.gains).forEach(g => { g.gain.value = voice.deafened ? 0 : 1; });
     renderVoiceUI();
     showToast(voice.deafened ? '🔕 صوت الروم مكتوم' : '🔊 صوت الروم شغال');
   }
@@ -2510,6 +2632,7 @@ const QR = (() => {
     voice.joined = false;
     voice.muted = false;
     voice.deafened = false;
+    voice.peers = [];
     if (voice.pollTimer) { clearInterval(voice.pollTimer); voice.pollTimer = null; }
     if (voice.meterTimer) { clearInterval(voice.meterTimer); voice.meterTimer = null; }
     for (const pid of Object.keys(voice.pcs)) closePeer(pid);
@@ -2519,6 +2642,8 @@ const QR = (() => {
     }
     voice.analysers = {};
     voice.speaking = {};
+    voice.pendingIce = {};
+    voice.peerState = {};
     if (wasJoined && session.roomCode && session.playerId) {
       fetch('/api/voice/leave', {
         method: 'POST',
@@ -2534,8 +2659,6 @@ const QR = (() => {
   document.getElementById('btn-voice-spk').onclick = toggleVoiceDeafen;
   document.getElementById('btn-voice-leave').onclick = () => leaveVoiceChat(false);
   window.addEventListener('beforeunload', () => { if (voice.joined) leaveVoiceChat(true); });
-
-
 
   restoreSessionIfAny();
   loadServerInfo();

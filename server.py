@@ -8,6 +8,7 @@ Run: python3 server.py
 import json
 import os
 import random
+import secrets
 import socket
 import threading
 import time
@@ -884,6 +885,9 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 if not room:
                     self.send_json({"error": "الروم مش موجودة."}, 404)
                     return
+                if not any(p["id"] == pid for p in room.get("players", [])):
+                    self.send_json({"error": "غير مصرح لك بالوصول لصوت هذه الروم."}, 403)
+                    return
                 vp = cleanup_voice_peers(room)
                 if pid in vp:
                     vp[pid]["lastSeen"] = time.time()
@@ -942,7 +946,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 while code in ROOMS:
                     code = str(random.randint(1000, 9999))
 
-                host_id = "p1"
+                host_id = "p1_" + secrets.token_hex(4)
                 room = {
                     "code": code,
                     "roomName": room_name,
@@ -1001,7 +1005,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     self.send_json({"error": "الروم اكتملت بالعدد الأقصى للاعبين."}, 400)
                     return
 
-                pid = f"p{room['nextPid']}"
+                pid = f"p{room['nextPid']}_{secrets.token_hex(4)}"
                 room["nextPid"] += 1
                 room["players"].append({
                     "id": pid,
@@ -1307,6 +1311,10 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     return
                 if not from_id or not to_id or kind not in ("offer", "answer", "ice"):
                     self.send_json({"error": "إشارة غير صالحة."}, 400)
+                    return
+                member_ids = {p["id"] for p in room.get("players", [])}
+                if from_id not in member_ids or to_id not in member_ids:
+                    self.send_json({"error": "غير مصرح بتبادل الصوت خارج الروم."}, 403)
                     return
                 room["nextRtcId"] = room.get("nextRtcId", 0) + 1
                 room.setdefault("rtcSignals", []).append({
