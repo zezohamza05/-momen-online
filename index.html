@@ -2220,7 +2220,7 @@ const QR = (() => {
     inp.focus();
   });
 
-  // ==================== PRIVATE ROOM WEBRTC VOICE CHAT ====================
+  // ==================== PRIVATE ROOM WEBRTC VOICE CHAT (MOBILE FIXED) ====================
   const RTC_CFG = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
@@ -2244,6 +2244,10 @@ const QR = (() => {
     ],
     iceCandidatePoolSize: 4
   };
+
+  // Tiny silent WAV used to unlock <audio> elements inside a user tap on Android/iOS
+  const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
   const voice = {
     joined: false,
     muted: false,
@@ -2253,8 +2257,8 @@ const QR = (() => {
     pendingIce: {},  // peerId -> [RTCIceCandidateInit]
     peerState: {},   // peerId -> 'connecting' | 'connected'
     audios: {},      // peerId -> HTMLAudioElement
-    gains: {},       // peerId -> GainNode
-    analysers: {},   // peerId -> {analyser, data}
+    audioPool: [],   // Pre-unlocked <audio> elements for mobile browsers
+    localAnalyser: null,
     speaking: {},    // peerId -> bool
     peers: [],       // [{id, name, muted}]
     pollTimer: null,
@@ -2263,18 +2267,75 @@ const QR = (() => {
     audioCtx: null
   };
 
-  function ensureVoiceAudioCtx() {
-    try {
-      if (!voice.audioCtx) {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (AC) voice.audioCtx = new AC();
+  function unlockMobileAudioPool() {
+    const container = document.getElementById('voice-audios');
+    if (!container) return;
+    while (voice.audioPool.length < 8) {
+      const a = document.createElement('audio');
+      a.autoplay = true;
+      a.playsInline = true;
+      a.setAttribute('playsinline', '');
+      a.setAttribute('webkit-playsinline', '');
+      a.preload = 'auto';
+      a.volume = 1.0;
+      a.src = SILENT_WAV;
+      container.appendChild(a);
+      voice.audioPool.push(a);
+    }
+    // Play silent WAV inside user gesture to permanently unlock all pooled elements on Android/iOS
+    voice.audioPool.forEach(a => {
+      if (!a.srcObject) {
+        a.muted = false;
+        a.volume = 1.0;
+        const pr = a.play();
+        if (pr && pr.catch) pr.catch(() => {});
       }
-      if (voice.audioCtx && voice.audioCtx.state === 'suspended') {
-        voice.audioCtx.resume().catch(() => {});
-      }
-    } catch (e) {}
-    return voice.audioCtx;
+    });
+    // Also retry any active peer audio elements
+    Object.values(voice.audios).forEach(a => {
+      a.muted = voice.deafened;
+      a.volume = 1.0;
+      const pr = a.play();
+      if (pr && pr.catch) pr.catch(() => {});
+    });
   }
+
+  function acquireAudioEl(peerId) {
+    if (voice.audios[peerId]) return voice.audios[peerId];
+    let a = voice.audioPool.find(el => !el.dataset.peerId);
+    if (!a) {
+      a = document.createElement('audio');
+      a.autoplay = true;
+      a.playsInline = true;
+      a.setAttribute('playsinline', '');
+      a.setAttribute('webkit-playsinline', '');
+      document.getElementById('voice-audios').appendChild(a);
+      voice.audioPool.push(a);
+    }
+    a.dataset.peerId = peerId;
+    voice.audios[peerId] = a;
+    return a;
+  }
+
+  function releaseAudioEl(peerId) {
+    const a = voice.audios[peerId];
+    if (a) {
+      try { a.pause(); a.srcObject = null; delete a.dataset.peerId; } catch (e) {}
+      delete voice.audios[peerId];
+    }
+  }
+
+  // Resume any blocked remote audio on any tap anywhere in the app
+  document.addEventListener('pointerdown', () => {
+    if (!voice.joined) return;
+    Object.values(voice.audios).forEach(a => {
+      if (a.srcObject && a.paused) {
+        a.muted = voice.deafened;
+        a.volume = 1.0;
+        a.play().catch(() => {});
+      }
+    });
+  }, { passive: true });
 
   function renderVoiceUI() {
     const micBtn = document.getElementById('btn-voice-mic');
@@ -2282,7 +2343,6 @@ const QR = (() => {
     const leaveBtn = document.getElementById('btn-voice-leave');
     const bar = document.getElementById('voice-bar');
 
-    // Never show voice bar when not inside an active room
     if (!session.roomCode) {
       bar.classList.add('hidden');
       bar.innerHTML = '';
@@ -2324,42 +2384,35 @@ const QR = (() => {
     }
   }
 
-  function attachAnalyser(peerId, stream, playToSpeakers = false) {
+  function attachLocalMeter(stream) {
     try {
-      const ctx = ensureVoiceAudioCtx();
-      if (!ctx) return;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
+      if (!voice.audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) voice.audioCtx = new AC();
+      }
+      if (!voice.audioCtx) return;
+      if (voice.audioCtx.state === 'suspended') voice.audioCtx.resume().catch(() => {});
+      const src = voice.audioCtx.createMediaStreamSource(stream);
+      const analyser = voice.audioCtx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
-      if (playToSpeakers) {
-        const gain = ctx.createGain();
-        gain.gain.value = voice.deafened ? 0 : 1;
-        src.connect(gain);
-        gain.connect(ctx.destination);
-        voice.gains[peerId] = gain;
-      }
-      voice.analysers[peerId] = { analyser, data: new Uint8Array(analyser.frequencyBinCount) };
+      voice.localAnalyser = { analyser, data: new Uint8Array(analyser.frequencyBinCount) };
     } catch (e) {}
   }
 
   function startVoiceMeter() {
     if (voice.meterTimer) return;
     voice.meterTimer = setInterval(() => {
-      let changed = false;
-      for (const [pid, item] of Object.entries(voice.analysers)) {
-        item.analyser.getByteFrequencyData(item.data);
-        let sum = 0;
-        for (let i = 0; i < item.data.length; i++) sum += item.data[i];
-        const avg = sum / item.data.length;
-        const isNow = avg > 14;
-        if (!!voice.speaking[pid] !== isNow) {
-          voice.speaking[pid] = isNow;
-          changed = true;
-        }
+      if (!voice.localAnalyser || !session.playerId) return;
+      voice.localAnalyser.analyser.getByteFrequencyData(voice.localAnalyser.data);
+      let sum = 0;
+      for (let i = 0; i < voice.localAnalyser.data.length; i++) sum += voice.localAnalyser.data[i];
+      const isNow = (sum / voice.localAnalyser.data.length) > 14;
+      if (!!voice.speaking[session.playerId] !== isNow) {
+        voice.speaking[session.playerId] = isNow;
+        renderVoiceUI();
       }
-      if (changed) renderVoiceUI();
-    }, 180);
+    }, 200);
   }
 
   function closePeer(peerId) {
@@ -2367,17 +2420,9 @@ const QR = (() => {
       try { voice.pcs[peerId].close(); } catch (e) {}
       delete voice.pcs[peerId];
     }
-    if (voice.audios[peerId]) {
-      try { voice.audios[peerId].srcObject = null; voice.audios[peerId].remove(); } catch (e) {}
-      delete voice.audios[peerId];
-    }
-    if (voice.gains[peerId]) {
-      try { voice.gains[peerId].disconnect(); } catch (e) {}
-      delete voice.gains[peerId];
-    }
+    releaseAudioEl(peerId);
     delete voice.pendingIce[peerId];
     delete voice.peerState[peerId];
-    delete voice.analysers[peerId];
     delete voice.speaking[peerId];
   }
 
@@ -2425,29 +2470,19 @@ const QR = (() => {
     };
 
     pc.ontrack = ev => {
+      // IMPORTANT: Do NOT attach remote WebRTC stream to WebAudio AudioContext on mobile
+      // (causes Chrome Android mute/earpiece bug). Use the pre-unlocked <audio> directly!
       const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
-      let audio = voice.audios[peerId];
-      if (!audio) {
-        audio = document.createElement('audio');
-        audio.autoplay = true;
-        audio.playsInline = true;
-        audio.setAttribute('playsinline', '');
-        audio.setAttribute('webkit-playsinline', '');
-        audio.volume = 1.0;
-        document.getElementById('voice-audios').appendChild(audio);
-        voice.audios[peerId] = audio;
-      }
+      const audio = acquireAudioEl(peerId);
+      audio.src = '';
       audio.srcObject = stream;
       audio.muted = voice.deafened;
+      audio.volume = 1.0;
       const p = audio.play();
       if (p && p.catch) {
         p.catch(() => {
-          // Fallback: play via unlocked WebAudio GainNode if <audio> autoplay was blocked
-          attachAnalyser(peerId, stream, true);
+          showToast('🔊 اضغط على الشاشة لتشغيل صوت الروم');
         });
-      }
-      if (!voice.analysers[peerId]) {
-        attachAnalyser(peerId, stream, false);
       }
       voice.peerState[peerId] = 'connected';
       renderVoiceUI();
@@ -2490,7 +2525,6 @@ const QR = (() => {
     for (const pid of Object.keys(voice.pcs)) {
       if (!activeIds.has(pid)) closePeer(pid);
     }
-    // Deterministic initiator: higher playerId sends offer
     for (const p of voice.peers) {
       if (p.id === session.playerId) continue;
       if (!voice.pcs[p.id] && String(session.playerId) > String(p.id)) {
@@ -2570,8 +2604,8 @@ const QR = (() => {
       showToast('المايك بيشتغل على رابط الموقع الآمن (HTTPS) بس 🎙️');
       return;
     }
-    // Unlock audio context right inside the user tap gesture
-    ensureVoiceAudioCtx();
+    // CRITICAL: Unlock mobile <audio> elements synchronously inside user tap BEFORE any await!
+    unlockMobileAudioPool();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -2581,7 +2615,7 @@ const QR = (() => {
       voice.muted = false;
       voice.deafened = false;
       voice.lastSigId = 0;
-      attachAnalyser(session.playerId, stream, false);
+      attachLocalMeter(stream);
       startVoiceMeter();
 
       const data = await apiPost('/api/voice/join', {
@@ -2600,7 +2634,7 @@ const QR = (() => {
   }
 
   async function toggleMicMute() {
-    ensureVoiceAudioCtx();
+    unlockMobileAudioPool();
     if (!voice.joined) {
       await joinVoiceChat();
       return;
@@ -2619,10 +2653,12 @@ const QR = (() => {
   }
 
   function toggleVoiceDeafen() {
-    ensureVoiceAudioCtx();
+    unlockMobileAudioPool();
     voice.deafened = !voice.deafened;
-    Object.values(voice.audios).forEach(a => { a.muted = voice.deafened; });
-    Object.values(voice.gains).forEach(g => { g.gain.value = voice.deafened ? 0 : 1; });
+    Object.values(voice.audios).forEach(a => {
+      a.muted = voice.deafened;
+      if (!voice.deafened && a.srcObject && a.paused) a.play().catch(() => {});
+    });
     renderVoiceUI();
     showToast(voice.deafened ? '🔕 صوت الروم مكتوم' : '🔊 صوت الروم شغال');
   }
@@ -2640,7 +2676,7 @@ const QR = (() => {
       voice.localStream.getTracks().forEach(t => t.stop());
       voice.localStream = null;
     }
-    voice.analysers = {};
+    voice.localAnalyser = null;
     voice.speaking = {};
     voice.pendingIce = {};
     voice.peerState = {};
