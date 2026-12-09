@@ -906,7 +906,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     for c in chunks
                     if c["id"] > since and c["from"] != pid
                 ]
-                latest_id = chunks[-1]["id"] if chunks else since
+                latest_id = room.get("nextVoiceChunkId", 0)
                 peers_out = [
                     {"id": p_id, "name": info.get("name", ""), "muted": bool(info.get("muted", False))}
                     for p_id, info in vp.items()

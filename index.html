@@ -2514,7 +2514,7 @@ const QR = (() => {
       });
       // Skip any old chunks before we joined
       try {
-        const initR = await fetch(`/api/voice/chunks?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=999999999`);
+        const initR = await fetch(`/api/voice/chunks?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=0`);
         if (initR.ok) {
           const initD = await initR.json();
           voice.lastChunkId = initD.latestId || 0;
