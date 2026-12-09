@@ -11,6 +11,7 @@ import random
 import socket
 import threading
 import time
+from urllib.parse import parse_qs
 from datetime import datetime, timezone, timedelta
 
 ADMIN_KEY = "ziadshamad"
@@ -681,6 +682,25 @@ def run_bot_step(room_code):
                     continue_flow(room)
 
 
+
+def cleanup_voice_peers(room):
+    now = time.time()
+    vp = room.setdefault("voicePeers", {})
+    stale = [pid for pid, info in vp.items() if now - info.get("lastSeen", 0) > 15]
+    changed = False
+    for pid in stale:
+        vp.pop(pid, None)
+        changed = True
+    # Also prune old WebRTC signals (> 45s)
+    sigs = room.setdefault("rtcSignals", [])
+    if sigs:
+        fresh = [s for s in sigs if now - s.get("ts", 0) <= 45]
+        if len(fresh) != len(sigs):
+            room["rtcSignals"] = fresh[-150:]
+    if changed:
+        room["version"] += 1
+    return vp
+
 def serialize_room(room):
     players_out = []
     for p in room["players"]:
@@ -722,6 +742,10 @@ def serialize_room(room):
         "logs": room["logs"],
         "events": room["events"],
         "chat": room.get("chat", []),
+        "voicePeers": [
+            {"id": pid, "name": info.get("name", ""), "muted": bool(info.get("muted", False))}
+            for pid, info in cleanup_voice_peers(room).items()
+        ],
         "liveMessage": room["liveMessage"],
         "lastRoundSummary": room["lastRoundSummary"],
         "championName": room.get("championName"),
@@ -845,6 +869,40 @@ class Flip7Handler(BaseHTTPRequestHandler):
             else:
                 url = f"http://{get_lan_ip()}:{PORT}"
             self.send_json({"lanUrl": url, "port": PORT})
+            return
+
+        if parsed.path == "/api/voice/poll":
+            qs = parse_qs(parsed.query)
+            code = (qs.get("code", [""])[0] or "").strip().upper()
+            pid = (qs.get("playerId", [""])[0] or "").strip()
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except Exception:
+                since = 0
+            with ROOMS_LOCK:
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "الروم مش موجودة."}, 404)
+                    return
+                vp = cleanup_voice_peers(room)
+                if pid in vp:
+                    vp[pid]["lastSeen"] = time.time()
+                sigs = [
+                    {
+                        "id": s["id"],
+                        "from": s["from"],
+                        "to": s["to"],
+                        "kind": s["kind"],
+                        "data": s["data"],
+                    }
+                    for s in room.get("rtcSignals", [])
+                    if s["to"] == pid and s["id"] > since
+                ]
+                peers_out = [
+                    {"id": p_id, "name": info.get("name", ""), "muted": bool(info.get("muted", False))}
+                    for p_id, info in vp.items()
+                ]
+                self.send_json({"signals": sigs, "voicePeers": peers_out})
             return
 
         if parsed.path == "/api/state":
@@ -1118,6 +1176,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 code = str(body.get("roomCode") or "").strip().upper()
                 pid = body.get("playerId")
                 text = str(body.get("text") or "").strip()[:240]
+                reply_to_id = body.get("replyToId")
                 room = ROOMS.get(code)
                 if not room:
                     self.send_json({"error": "الروم مش موجودة."}, 404)
@@ -1126,6 +1185,19 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 if not sender or not text:
                     self.send_json({"error": "رسالة غير صالحة."}, 400)
                     return
+                reply_obj = None
+                if reply_to_id is not None:
+                    try:
+                        rid = int(reply_to_id)
+                        orig = next((m for m in room.get("chat", []) if m.get("id") == rid), None)
+                        if orig:
+                            reply_obj = {
+                                "id": orig["id"],
+                                "senderName": orig["senderName"],
+                                "text": str(orig["text"])[:90],
+                            }
+                    except Exception:
+                        reply_obj = None
                 room["nextChatId"] = room.get("nextChatId", 0) + 1
                 msg = {
                     "id": room["nextChatId"],
@@ -1133,12 +1205,121 @@ class Flip7Handler(BaseHTTPRequestHandler):
                     "senderName": sender["name"],
                     "text": text,
                     "time": datetime.now(CAIRO_TZ).strftime("%I:%M %p"),
+                    "replyTo": reply_obj,
+                    "reactions": {},
                 }
                 room.setdefault("chat", []).append(msg)
                 if len(room["chat"]) > 80:
                     room["chat"] = room["chat"][-80:]
                 room["version"] += 1
                 self.send_json({"room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/chat_react":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                msg_id = body.get("messageId")
+                emoji = str(body.get("emoji") or "").strip()[:8]
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "الروم مش موجودة."}, 404)
+                    return
+                sender = next((p for p in room["players"] if p["id"] == pid), None)
+                if not sender or not emoji:
+                    self.send_json({"error": "بيانات غير صالحة."}, 400)
+                    return
+                try:
+                    mid = int(msg_id)
+                except Exception:
+                    self.send_json({"error": "رسالة غير صالحة."}, 400)
+                    return
+                target_msg = next((m for m in room.get("chat", []) if m.get("id") == mid), None)
+                if not target_msg:
+                    self.send_json({"error": "الرسالة غير موجودة."}, 404)
+                    return
+                reacts = target_msg.setdefault("reactions", {})
+                users = reacts.setdefault(emoji, [])
+                if pid in users:
+                    users.remove(pid)
+                    if not users:
+                        reacts.pop(emoji, None)
+                else:
+                    users.append(pid)
+                room["version"] += 1
+                self.send_json({"room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/voice/join":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                muted = bool(body.get("muted", False))
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "الروم مش موجودة."}, 404)
+                    return
+                player = next((p for p in room["players"] if p["id"] == pid), None)
+                if not player:
+                    self.send_json({"error": "اللاعب غير موجود في الروم."}, 400)
+                    return
+                vp = cleanup_voice_peers(room)
+                prev = vp.get(pid)
+                vp[pid] = {
+                    "name": player["name"],
+                    "muted": muted,
+                    "lastSeen": time.time(),
+                }
+                if prev is None or prev.get("muted") != muted:
+                    room["version"] += 1
+                peers_out = [
+                    {"id": p_id, "name": info.get("name", ""), "muted": bool(info.get("muted", False))}
+                    for p_id, info in vp.items()
+                ]
+                self.send_json({"ok": True, "voicePeers": peers_out, "room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/voice/leave":
+                code = str(body.get("roomCode") or "").strip().upper()
+                pid = body.get("playerId")
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"ok": True})
+                    return
+                vp = room.setdefault("voicePeers", {})
+                if pid in vp:
+                    vp.pop(pid, None)
+                    room["rtcSignals"] = [
+                        s for s in room.get("rtcSignals", [])
+                        if s.get("from") != pid and s.get("to") != pid
+                    ]
+                    room["version"] += 1
+                self.send_json({"ok": True, "room": serialize_room(room)})
+                return
+
+            if parsed.path == "/api/voice/signal":
+                code = str(body.get("roomCode") or "").strip().upper()
+                from_id = body.get("fromId")
+                to_id = body.get("toId")
+                kind = str(body.get("kind") or "").strip()
+                data = body.get("data")
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"error": "الروم مش موجودة."}, 404)
+                    return
+                if not from_id or not to_id or kind not in ("offer", "answer", "ice"):
+                    self.send_json({"error": "إشارة غير صالحة."}, 400)
+                    return
+                room["nextRtcId"] = room.get("nextRtcId", 0) + 1
+                room.setdefault("rtcSignals", []).append({
+                    "id": room["nextRtcId"],
+                    "from": from_id,
+                    "to": to_id,
+                    "kind": kind,
+                    "data": data,
+                    "ts": time.time(),
+                })
+                if len(room["rtcSignals"]) > 150:
+                    room["rtcSignals"] = room["rtcSignals"][-150:]
+                self.send_json({"ok": True, "id": room["nextRtcId"]})
                 return
 
             if parsed.path == "/api/start":

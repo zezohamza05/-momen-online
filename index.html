@@ -377,6 +377,105 @@
       display: flex; gap: 8px; padding: 10px; background: rgba(0,0,0,0.35);
       border-top: 1px solid rgba(255,255,255,0.1);
     }
+
+    /* ==================== CHAT REPLY & REACTIONS ==================== */
+    .chat-bubble { position: relative; }
+    .chat-quote {
+      background: rgba(0,0,0,0.32);
+      border-right: 3px solid var(--gold);
+      border-radius: 8px;
+      padding: 4px 8px;
+      margin-bottom: 6px;
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.35;
+    }
+    .chat-quote strong { color: var(--gold); display: block; font-size: 10px; margin-bottom: 1px; }
+    .chat-actions {
+      display: inline-flex; gap: 4px; margin-top: 4px; opacity: 0.82;
+    }
+    .chat-act-btn {
+      border: none; background: rgba(255,255,255,0.08); color: #e2e8f0;
+      border-radius: 8px; padding: 2px 7px; font-size: 11px; cursor: pointer;
+    }
+    .chat-act-btn:active { transform: scale(0.9); }
+    .react-picker {
+      display: flex; gap: 4px; margin-top: 5px; padding: 4px 7px;
+      background: #06171a; border: 1px solid rgba(245,196,81,0.45);
+      border-radius: 999px; width: fit-content;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.55);
+    }
+    .react-pick-btn {
+      border: none; background: transparent; font-size: 17px; cursor: pointer;
+      padding: 2px 4px; border-radius: 8px; transition: transform 0.12s;
+    }
+    .react-pick-btn:active { transform: scale(1.25); }
+    .chat-reacts {
+      display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px;
+    }
+    .react-pill {
+      display: inline-flex; align-items: center; gap: 3px;
+      padding: 2px 7px; border-radius: 999px; font-size: 12px; font-weight: 800;
+      background: rgba(0,0,0,0.38); border: 1px solid rgba(255,255,255,0.18);
+      color: #fff; cursor: pointer;
+    }
+    .react-pill.mine {
+      background: rgba(245,196,81,0.22); border-color: var(--gold); color: var(--gold);
+    }
+    #chat-reply-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 12px; background: rgba(245,196,81,0.12);
+      border-top: 1px solid rgba(245,196,81,0.35); font-size: 12px; color: #e2e8f0;
+    }
+    #chat-reply-bar.hidden { display: none; }
+
+    /* ==================== PUBG-STYLE VOICE CHAT ==================== */
+    #voice-controls {
+      position: fixed; bottom: 138px; left: 14px; z-index: 42;
+      display: flex; flex-direction: column; align-items: center; gap: 8px;
+    }
+    #voice-controls.hidden { display: none; }
+    .voice-fab {
+      width: 52px; height: 52px; border-radius: 50%;
+      border: 2px solid rgba(255,255,255,0.28);
+      background: linear-gradient(135deg, #0f3a3e, #07191b);
+      color: #fff; font-size: 22px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.55); transition: all 0.15s;
+      position: relative;
+    }
+    .voice-fab:active { transform: scale(0.92); }
+    .voice-fab.live {
+      border-color: #34d399; background: linear-gradient(135deg, #0d6e52, #064e3b);
+      box-shadow: 0 0 18px rgba(52,211,153,0.55);
+    }
+    .voice-fab.muted {
+      border-color: #fb7185; background: linear-gradient(135deg, #7f1d1d, #450a0a);
+    }
+    .voice-fab-mini {
+      width: 40px; height: 40px; font-size: 17px;
+    }
+    #voice-bar {
+      position: fixed; top: 8px; left: 50%; transform: translateX(-50%);
+      z-index: 41; max-width: 92vw;
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+      padding: 5px 12px; border-radius: 999px;
+      background: rgba(5,19,21,0.88); border: 1.5px solid rgba(52,211,153,0.45);
+      backdrop-filter: blur(8px); box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+      font-size: 11px; font-weight: 800; color: #e2e8f0;
+    }
+    #voice-bar.hidden { display: none; }
+    .vp-chip {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 2px 8px; border-radius: 999px;
+      background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16);
+      transition: all 0.12s;
+    }
+    .vp-chip.speaking {
+      background: rgba(52,211,153,0.28); border-color: #34d399; color: #6ee7b7;
+      box-shadow: 0 0 10px rgba(52,211,153,0.6);
+    }
+    .vp-chip.muted-chip { opacity: 0.6; }
   </style>
 </head>
 <body>
@@ -651,6 +750,15 @@
   </div>
 </div>
 
+<!-- PUBG-STYLE VOICE BAR & FLOATING MIC CONTROLS -->
+<div id="voice-bar" class="hidden"></div>
+<div id="voice-controls" class="hidden">
+  <button id="btn-voice-leave" class="voice-fab voice-fab-mini hidden" title="خروج من المايك" style="border-color:#fb7185;background:#450a0a;">📞</button>
+  <button id="btn-voice-spk" class="voice-fab voice-fab-mini hidden" title="كتم/فتح سماع الروم">🔊</button>
+  <button id="btn-voice-mic" class="voice-fab" title="فتح المايك والكلام مع الروم">🎙️</button>
+</div>
+<div id="voice-audios" style="display:none;"></div>
+
 <!-- FLOATING CHAT BUTTON & DRAWER -->
 <button id="chat-fab" class="hidden" title="شات الروم">
   💬
@@ -677,6 +785,13 @@
       <button type="button" class="emoji-btn">😎</button>
       <button type="button" class="emoji-btn">👑</button>
       <button type="button" class="emoji-btn">🤣</button>
+    </div>
+    <div id="chat-reply-bar" class="hidden">
+      <div style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+        ↩️ <strong id="chat-reply-name" style="color:var(--gold);"></strong>:
+        <span id="chat-reply-text" style="opacity:0.85;"></span>
+      </div>
+      <button id="btn-reply-cancel" type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:12px;">✕</button>
     </div>
     <div class="chat-input-bar">
       <input id="chat-input" type="text" dir="auto" maxlength="240" placeholder="اكتب رسالة..." style="flex:1;" />
@@ -1447,7 +1562,9 @@ const QR = (() => {
     leaveBtn.textContent = isHost ? 'إغلاق الروم ✕' : 'مغادرة الروم';
     leaveBtn.classList.remove('hidden');
     document.getElementById('chat-fab').classList.remove('hidden');
+    document.getElementById('voice-controls').classList.remove('hidden');
     renderChat(room.chat || []);
+    updateVoiceRoomState(room.voicePeers || []);
 
     if (room.phase === 'waiting') {
       document.getElementById('view-home').classList.add('hidden');
@@ -1816,7 +1933,10 @@ const QR = (() => {
     document.getElementById('btn-leave-room').classList.add('hidden');
     document.getElementById('chat-fab').classList.add('hidden');
     document.getElementById('chat-drawer').classList.add('hidden');
-    chatState.lastSeenId = 0; chatState.lastRenderedId = 0;
+    document.getElementById('voice-controls').classList.add('hidden');
+    document.getElementById('voice-bar').classList.add('hidden');
+    leaveVoiceChat(true);
+    chatState.lastSeenId = 0; chatState.lastRenderedSig = ''; cancelReply();
     document.getElementById('view-home').classList.remove('hidden');
     if (toastMsg) showToast(toastMsg);
   }
@@ -1905,8 +2025,60 @@ const QR = (() => {
     } catch (_) {}
   }
 
-  // ==================== IN-ROOM CHAT LOGIC ====================
-  let chatState = { open: false, lastSeenId: 0, lastRenderedId: 0 };
+  // ==================== IN-ROOM CHAT LOGIC (REPLY + REACTIONS) ====================
+  const REACT_EMOJIS = ['😂', '❤️', '🔥', '👍', '😮', '😢'];
+  let chatState = {
+    open: false,
+    lastSeenId: 0,
+    lastRenderedSig: '',
+    replyTo: null,       // {id, senderName, text}
+    openPickerId: null   // message id currently showing emoji picker
+  };
+
+  function setReplyTo(msgId) {
+    if (!currentRoom || !currentRoom.chat) return;
+    const m = currentRoom.chat.find(x => x.id === msgId);
+    if (!m) return;
+    chatState.replyTo = { id: m.id, senderName: m.senderName, text: m.text };
+    document.getElementById('chat-reply-name').textContent = m.senderName;
+    document.getElementById('chat-reply-text').textContent = m.text;
+    document.getElementById('chat-reply-bar').classList.remove('hidden');
+    document.getElementById('chat-input').focus();
+  }
+
+  function cancelReply() {
+    chatState.replyTo = null;
+    const bar = document.getElementById('chat-reply-bar');
+    if (bar) bar.classList.add('hidden');
+  }
+
+  function toggleReactPicker(msgId) {
+    chatState.openPickerId = (chatState.openPickerId === msgId) ? null : msgId;
+    chatState.lastRenderedSig = '';
+    if (currentRoom) renderChat(currentRoom.chat || []);
+  }
+
+  async function sendChatReact(msgId, emoji) {
+    chatState.openPickerId = null;
+    if (!session.roomCode || !session.playerId) return;
+    try {
+      const data = await apiPost('/api/chat_react', {
+        roomCode: session.roomCode,
+        playerId: session.playerId,
+        messageId: msgId,
+        emoji
+      });
+      if (data.room) {
+        session.lastVersion = data.room.version;
+        currentRoom = data.room;
+        renderChat(data.room.chat || []);
+      }
+    } catch (e) { showToast(e.message); }
+  }
+
+  window.__chatReply = setReplyTo;
+  window.__chatPick = toggleReactPicker;
+  window.__chatReact = sendChatReact;
 
   function renderChat(msgs) {
     const box = document.getElementById('chat-msgs');
@@ -1914,6 +2086,7 @@ const QR = (() => {
     if (!msgs || !msgs.length) {
       box.innerHTML = '<div style="text-align:center;color:var(--muted);font-size:12px;margin:auto;opacity:0.75;">ابدأ الكلام مع صحابك هنا (عربي، English، وإيموجي 😎)</div>';
       badge.classList.add('hidden');
+      chatState.lastRenderedSig = 'empty';
       return;
     }
     const maxId = msgs[msgs.length - 1].id;
@@ -1929,30 +2102,73 @@ const QR = (() => {
         badge.classList.add('hidden');
       }
     }
-    if (maxId === chatState.lastRenderedId) return;
-    chatState.lastRenderedId = maxId;
+
+    const sig = JSON.stringify(msgs.map(m => [m.id, m.reactions || {}])) + '|' + String(chatState.openPickerId || '');
+    if (sig === chatState.lastRenderedSig) return;
+    const wasNearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+    const prevMax = chatState.lastMaxId || 0;
+    chatState.lastRenderedSig = sig;
+    chatState.lastMaxId = maxId;
 
     box.innerHTML = msgs.map(m => {
       const isMe = m.senderId === session.playerId;
+      const quoteHtml = m.replyTo ? `
+        <div class="chat-quote">
+          <strong>↩️ ${esc(m.replyTo.senderName)}</strong>
+          <div dir="auto">${esc(m.replyTo.text)}</div>
+        </div>
+      ` : '';
+
+      const reactsObj = m.reactions || {};
+      const reactEntries = Object.entries(reactsObj).filter(([, arr]) => Array.isArray(arr) && arr.length > 0);
+      const reactsHtml = reactEntries.length ? `
+        <div class="chat-reacts">
+          ${reactEntries.map(([em, arr]) => {
+            const mine = arr.includes(session.playerId);
+            return `<button type="button" class="react-pill ${mine ? 'mine' : ''}" onclick="window.__chatReact(${m.id}, '${em}')">${em} <span>${arr.length}</span></button>`;
+          }).join('')}
+        </div>
+      ` : '';
+
+      const pickerHtml = (chatState.openPickerId === m.id) ? `
+        <div class="react-picker">
+          ${REACT_EMOJIS.map(em => `<button type="button" class="react-pick-btn" onclick="window.__chatReact(${m.id}, '${em}')">${em}</button>`).join('')}
+        </div>
+      ` : '';
+
       return `
-        <div class="chat-bubble ${isMe ? 'me' : 'other'}">
+        <div class="chat-bubble ${isMe ? 'me' : 'other'}" ondblclick="window.__chatPick(${m.id})">
           <div class="chat-meta"><span>${esc(m.senderName)}</span><span style="direction:ltr;opacity:0.75;">${esc(m.time || '')}</span></div>
+          ${quoteHtml}
           <div dir="auto">${esc(m.text)}</div>
+          ${reactsHtml}
+          <div class="chat-actions">
+            <button type="button" class="chat-act-btn" onclick="window.__chatReply(${m.id})" title="رد على الرسالة">↩️ رد</button>
+            <button type="button" class="chat-act-btn" onclick="window.__chatPick(${m.id})" title="ريأكت">😊</button>
+          </div>
+          ${pickerHtml}
         </div>
       `;
     }).join('');
-    box.scrollTop = box.scrollHeight;
+    if (wasNearBottom || maxId > prevMax) {
+      box.scrollTop = box.scrollHeight;
+    }
   }
 
   async function sendChatText(text) {
     const clean = (text || '').trim();
     if (!clean || !session.roomCode) return;
+    const payload = {
+      roomCode: session.roomCode,
+      playerId: session.playerId,
+      text: clean
+    };
+    if (chatState.replyTo) {
+      payload.replyToId = chatState.replyTo.id;
+    }
     try {
-      const data = await apiPost('/api/chat', {
-        roomCode: session.roomCode,
-        playerId: session.playerId,
-        text: clean
-      });
+      const data = await apiPost('/api/chat', payload);
+      cancelReply();
       if (data.room) {
         session.lastVersion = data.room.version;
         currentRoom = data.room;
@@ -1961,6 +2177,7 @@ const QR = (() => {
     } catch (e) { showToast(e.message); }
   }
 
+  document.getElementById('btn-reply-cancel').onclick = cancelReply;
   document.getElementById('chat-fab').onclick = () => {
     chatState.open = true;
     document.getElementById('chat-drawer').classList.remove('hidden');
@@ -1973,19 +2190,21 @@ const QR = (() => {
   };
   document.getElementById('btn-chat-close').onclick = () => {
     chatState.open = false;
+    chatState.openPickerId = null;
     document.getElementById('chat-drawer').classList.add('hidden');
   };
   document.getElementById('chat-drawer').addEventListener('click', e => {
     if (e.target.id === 'chat-drawer') {
       chatState.open = false;
+      chatState.openPickerId = null;
       document.getElementById('chat-drawer').classList.add('hidden');
     }
   });
   document.getElementById('btn-chat-send').onclick = () => {
     const inp = document.getElementById('chat-input');
-    const val = inp.value;
+    const txt = inp.value;
     inp.value = '';
-    sendChatText(val);
+    sendChatText(txt);
   };
   document.getElementById('chat-input').addEventListener('keydown', e => {
     if (e.key === 'Enter') {
@@ -1993,17 +2212,330 @@ const QR = (() => {
       document.getElementById('btn-chat-send').click();
     }
   });
-  document.querySelectorAll('#chat-emojis .emoji-btn').forEach(btn => {
-    btn.onclick = () => {
-      const inp = document.getElementById('chat-input');
-      if (inp.value.trim()) {
-        inp.value += btn.textContent;
-        inp.focus();
-      } else {
-        sendChatText(btn.textContent);
+  document.getElementById('chat-emojis').addEventListener('click', e => {
+    const btn = e.target.closest('.emoji-btn');
+    if (!btn) return;
+    const inp = document.getElementById('chat-input');
+    inp.value += btn.textContent;
+    inp.focus();
+  });
+
+  // ==================== PUBG-STYLE WEBRTC VOICE CHAT ====================
+  const RTC_CFG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' }
+    ]
+  };
+  const voice = {
+    joined: false,
+    muted: false,
+    deafened: false,
+    localStream: null,
+    pcs: {},         // peerId -> RTCPeerConnection
+    audios: {},      // peerId -> HTMLAudioElement
+    analysers: {},   // peerId -> {analyser, data}
+    speaking: {},    // peerId -> bool
+    peers: [],       // [{id, name, muted}]
+    pollTimer: null,
+    meterTimer: null,
+    lastSigId: 0,
+    audioCtx: null
+  };
+
+  function renderVoiceUI() {
+    const micBtn = document.getElementById('btn-voice-mic');
+    const spkBtn = document.getElementById('btn-voice-spk');
+    const leaveBtn = document.getElementById('btn-voice-leave');
+    const bar = document.getElementById('voice-bar');
+
+    if (voice.joined) {
+      spkBtn.classList.remove('hidden');
+      leaveBtn.classList.remove('hidden');
+      micBtn.classList.toggle('live', !voice.muted);
+      micBtn.classList.toggle('muted', voice.muted);
+      micBtn.textContent = voice.muted ? '🔇' : '🎙️';
+      micBtn.title = voice.muted ? 'اضغط لفتح المايك' : 'المايك شغال (اضغط للكتم)';
+      spkBtn.textContent = voice.deafened ? '🔕' : '🔊';
+      spkBtn.classList.toggle('muted', voice.deafened);
+    } else {
+      spkBtn.classList.add('hidden');
+      leaveBtn.classList.add('hidden');
+      micBtn.classList.remove('live', 'muted');
+      micBtn.textContent = '🎙️';
+      micBtn.title = 'اضغط لتشغيل المايك والكلام مع الروم';
+    }
+
+    if (voice.peers && voice.peers.length > 0) {
+      bar.classList.remove('hidden');
+      bar.innerHTML = `<span style="color:#34d399;">🎙️ الصوت:</span>` + voice.peers.map(p => {
+        const isSpk = !p.muted && !!voice.speaking[p.id];
+        return `<span class="vp-chip ${isSpk ? 'speaking' : ''} ${p.muted ? 'muted-chip' : ''}">${p.muted ? '🔇' : '🟢'} ${esc(p.name)}</span>`;
+      }).join('');
+    } else {
+      bar.classList.add('hidden');
+    }
+  }
+
+  function attachAnalyser(peerId, stream) {
+    try {
+      if (!voice.audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        voice.audioCtx = new AC();
+      }
+      if (voice.audioCtx.state === 'suspended') voice.audioCtx.resume().catch(() => {});
+      const src = voice.audioCtx.createMediaStreamSource(stream);
+      const analyser = voice.audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      voice.analysers[peerId] = { analyser, data: new Uint8Array(analyser.frequencyBinCount) };
+    } catch (e) {}
+  }
+
+  function startVoiceMeter() {
+    if (voice.meterTimer) return;
+    voice.meterTimer = setInterval(() => {
+      let changed = false;
+      for (const [pid, item] of Object.entries(voice.analysers)) {
+        item.analyser.getByteFrequencyData(item.data);
+        let sum = 0;
+        for (let i = 0; i < item.data.length; i++) sum += item.data[i];
+        const avg = sum / item.data.length;
+        const isNow = avg > 16;
+        if (!!voice.speaking[pid] !== isNow) {
+          voice.speaking[pid] = isNow;
+          changed = true;
+        }
+      }
+      if (changed) renderVoiceUI();
+    }, 180);
+  }
+
+  function closePeer(peerId) {
+    if (voice.pcs[peerId]) {
+      try { voice.pcs[peerId].close(); } catch (e) {}
+      delete voice.pcs[peerId];
+    }
+    if (voice.audios[peerId]) {
+      try { voice.audios[peerId].srcObject = null; voice.audios[peerId].remove(); } catch (e) {}
+      delete voice.audios[peerId];
+    }
+    delete voice.analysers[peerId];
+    delete voice.speaking[peerId];
+  }
+
+  function sendRtcSignal(toId, kind, data) {
+    if (!session.roomCode || !session.playerId) return;
+    fetch('/api/voice/signal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomCode: session.roomCode,
+        fromId: session.playerId,
+        toId,
+        kind,
+        data
+      })
+    }).catch(() => {});
+  }
+
+  function createPeerConnection(peerId) {
+    closePeer(peerId);
+    const pc = new RTCPeerConnection(RTC_CFG);
+    voice.pcs[peerId] = pc;
+
+    if (voice.localStream) {
+      voice.localStream.getTracks().forEach(track => pc.addTrack(track, voice.localStream));
+    }
+
+    pc.onicecandidate = ev => {
+      if (ev.candidate) {
+        sendRtcSignal(peerId, 'ice', ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
       }
     };
-  });
+
+    pc.ontrack = ev => {
+      const stream = ev.streams && ev.streams[0];
+      if (!stream) return;
+      let audio = voice.audios[peerId];
+      if (!audio) {
+        audio = document.createElement('audio');
+        audio.autoplay = true;
+        audio.playsInline = true;
+        document.getElementById('voice-audios').appendChild(audio);
+        voice.audios[peerId] = audio;
+      }
+      audio.srcObject = stream;
+      audio.muted = voice.deafened;
+      audio.play().catch(() => {});
+      attachAnalyser(peerId, stream);
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        closePeer(peerId);
+      }
+    };
+    return pc;
+  }
+
+  async function syncVoicePeers(peers) {
+    voice.peers = peers || [];
+    renderVoiceUI();
+    if (!voice.joined) return;
+
+    const activeIds = new Set(voice.peers.map(p => p.id));
+    // Close departed peers
+    for (const pid of Object.keys(voice.pcs)) {
+      if (!activeIds.has(pid)) closePeer(pid);
+    }
+    // Initiate WebRTC offer deterministically (higher playerId initiates)
+    for (const p of voice.peers) {
+      if (p.id === session.playerId) continue;
+      if (!voice.pcs[p.id] && String(session.playerId) > String(p.id)) {
+        try {
+          const pc = createPeerConnection(p.id);
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sendRtcSignal(p.id, 'offer', { type: offer.type, sdp: offer.sdp });
+        } catch (e) {}
+      }
+    }
+  }
+
+  function updateVoiceRoomState(peers) {
+    voice.peers = peers || [];
+    renderVoiceUI();
+    if (voice.joined) syncVoicePeers(voice.peers);
+  }
+
+  async function pollVoiceSignals() {
+    if (!voice.joined || !session.roomCode || !session.playerId) return;
+    try {
+      const r = await fetch(`/api/voice/poll?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=${voice.lastSigId}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      if (Array.isArray(data.voicePeers)) {
+        await syncVoicePeers(data.voicePeers);
+      }
+      const sigs = data.signals || [];
+      for (const s of sigs) {
+        if (s.id > voice.lastSigId) voice.lastSigId = s.id;
+        const from = s.from;
+        if (s.kind === 'offer') {
+          try {
+            const pc = createPeerConnection(from);
+            await pc.setRemoteDescription(new RTCSessionDescription(s.data));
+            const ans = await pc.createAnswer();
+            await pc.setLocalDescription(ans);
+            sendRtcSignal(from, 'answer', { type: ans.type, sdp: ans.sdp });
+          } catch (e) {}
+        } else if (s.kind === 'answer') {
+          const pc = voice.pcs[from];
+          if (pc && pc.signalingState === 'have-local-offer') {
+            try { await pc.setRemoteDescription(new RTCSessionDescription(s.data)); } catch (e) {}
+          }
+        } else if (s.kind === 'ice') {
+          const pc = voice.pcs[from];
+          if (pc && s.data) {
+            try { await pc.addIceCandidate(new RTCIceCandidate(s.data)); } catch (e) {}
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  async function joinVoiceChat() {
+    if (!session.roomCode || !session.playerId) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast('المايك بيشتغل على رابط الموقع الآمن (HTTPS) بس 🎙️');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      voice.localStream = stream;
+      voice.joined = true;
+      voice.muted = false;
+      voice.deafened = false;
+      voice.lastSigId = 0;
+      attachAnalyser(session.playerId, stream);
+      startVoiceMeter();
+
+      const data = await apiPost('/api/voice/join', {
+        roomCode: session.roomCode,
+        playerId: session.playerId,
+        muted: false
+      });
+      showToast('🎙️ المايك شغال! تقدر تتكلم مع الروم دلوقتي');
+      if (data.voicePeers) await syncVoicePeers(data.voicePeers);
+      if (voice.pollTimer) clearInterval(voice.pollTimer);
+      voice.pollTimer = setInterval(pollVoiceSignals, 1100);
+      pollVoiceSignals();
+    } catch (e) {
+      showToast('اسمح للمتصفح بالمايك عشان تتكلم مع صحابك 🎙️');
+    }
+  }
+
+  async function toggleMicMute() {
+    if (!voice.joined) {
+      await joinVoiceChat();
+      return;
+    }
+    voice.muted = !voice.muted;
+    if (voice.localStream) {
+      voice.localStream.getAudioTracks().forEach(t => { t.enabled = !voice.muted; });
+    }
+    renderVoiceUI();
+    apiPost('/api/voice/join', {
+      roomCode: session.roomCode,
+      playerId: session.playerId,
+      muted: voice.muted
+    }).catch(() => {});
+    showToast(voice.muted ? '🔇 المايك مكتوم' : '🎙️ المايك مفتوح');
+  }
+
+  function toggleVoiceDeafen() {
+    voice.deafened = !voice.deafened;
+    Object.values(voice.audios).forEach(a => { a.muted = voice.deafened; });
+    renderVoiceUI();
+    showToast(voice.deafened ? '🔕 صوت الروم مكتوم' : '🔊 صوت الروم شغال');
+  }
+
+  function leaveVoiceChat(silent = false) {
+    const wasJoined = voice.joined;
+    voice.joined = false;
+    voice.muted = false;
+    voice.deafened = false;
+    if (voice.pollTimer) { clearInterval(voice.pollTimer); voice.pollTimer = null; }
+    if (voice.meterTimer) { clearInterval(voice.meterTimer); voice.meterTimer = null; }
+    for (const pid of Object.keys(voice.pcs)) closePeer(pid);
+    if (voice.localStream) {
+      voice.localStream.getTracks().forEach(t => t.stop());
+      voice.localStream = null;
+    }
+    voice.analysers = {};
+    voice.speaking = {};
+    if (wasJoined && session.roomCode && session.playerId) {
+      fetch('/api/voice/leave', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomCode: session.roomCode, playerId: session.playerId })
+      }).catch(() => {});
+    }
+    renderVoiceUI();
+    if (wasJoined && !silent) showToast('📞 خرجت من المايك الصوتي');
+  }
+
+  document.getElementById('btn-voice-mic').onclick = toggleMicMute;
+  document.getElementById('btn-voice-spk').onclick = toggleVoiceDeafen;
+  document.getElementById('btn-voice-leave').onclick = () => leaveVoiceChat(false);
+  window.addEventListener('beforeunload', () => { if (voice.joined) leaveVoiceChat(true); });
+
+
 
   restoreSessionIfAny();
   loadServerInfo();
