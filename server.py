@@ -872,7 +872,7 @@ class Flip7Handler(BaseHTTPRequestHandler):
             self.send_json({"lanUrl": url, "port": PORT})
             return
 
-        if parsed.path == "/api/voice/poll":
+        if parsed.path == "/api/voice/chunks":
             qs = parse_qs(parsed.query)
             code = (qs.get("code", [""])[0] or "").strip().upper()
             pid = (qs.get("playerId", [""])[0] or "").strip()
@@ -891,22 +891,27 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 vp = cleanup_voice_peers(room)
                 if pid in vp:
                     vp[pid]["lastSeen"] = time.time()
-                sigs = [
+                now = time.time()
+                # Prune audio chunks older than 6 seconds
+                chunks = [c for c in room.get("voiceChunks", []) if now - c["ts"] <= 6.0]
+                room["voiceChunks"] = chunks[-80:]
+                out_chunks = [
                     {
-                        "id": s["id"],
-                        "from": s["from"],
-                        "to": s["to"],
-                        "kind": s["kind"],
-                        "data": s["data"],
+                        "id": c["id"],
+                        "from": c["from"],
+                        "name": c["name"],
+                        "sr": c["sr"],
+                        "pcm": c["pcm"],
                     }
-                    for s in room.get("rtcSignals", [])
-                    if s["to"] == pid and s["id"] > since
+                    for c in chunks
+                    if c["id"] > since and c["from"] != pid
                 ]
+                latest_id = chunks[-1]["id"] if chunks else since
                 peers_out = [
                     {"id": p_id, "name": info.get("name", ""), "muted": bool(info.get("muted", False))}
                     for p_id, info in vp.items()
                 ]
-                self.send_json({"signals": sigs, "voicePeers": peers_out})
+                self.send_json({"chunks": out_chunks, "latestId": latest_id, "voicePeers": peers_out})
             return
 
         if parsed.path == "/api/state":
@@ -1299,35 +1304,38 @@ class Flip7Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "room": serialize_room(room)})
                 return
 
-            if parsed.path == "/api/voice/signal":
+            if parsed.path == "/api/voice/chunk":
                 code = str(body.get("roomCode") or "").strip().upper()
-                from_id = body.get("fromId")
-                to_id = body.get("toId")
-                kind = str(body.get("kind") or "").strip()
-                data = body.get("data")
+                pid = body.get("playerId")
+                pcm = str(body.get("pcm") or "")
+                sr = int(body.get("sr") or 8000)
                 room = ROOMS.get(code)
                 if not room:
                     self.send_json({"error": "الروم مش موجودة."}, 404)
                     return
-                if not from_id or not to_id or kind not in ("offer", "answer", "ice"):
-                    self.send_json({"error": "إشارة غير صالحة."}, 400)
+                sender = next((p for p in room.get("players", []) if p["id"] == pid), None)
+                if not sender:
+                    self.send_json({"error": "غير مصرح بإرسال الصوت خارج الروم."}, 403)
                     return
-                member_ids = {p["id"] for p in room.get("players", [])}
-                if from_id not in member_ids or to_id not in member_ids:
-                    self.send_json({"error": "غير مصرح بتبادل الصوت خارج الروم."}, 403)
+                if not pcm or len(pcm) > 48000:
+                    self.send_json({"error": "بيانات صوت غير صالحة."}, 400)
                     return
-                room["nextRtcId"] = room.get("nextRtcId", 0) + 1
-                room.setdefault("rtcSignals", []).append({
-                    "id": room["nextRtcId"],
-                    "from": from_id,
-                    "to": to_id,
-                    "kind": kind,
-                    "data": data,
-                    "ts": time.time(),
+                vp = cleanup_voice_peers(room)
+                if pid in vp:
+                    vp[pid]["lastSeen"] = time.time()
+                room["nextVoiceChunkId"] = room.get("nextVoiceChunkId", 0) + 1
+                now = time.time()
+                chunks = [c for c in room.get("voiceChunks", []) if now - c["ts"] <= 6.0]
+                chunks.append({
+                    "id": room["nextVoiceChunkId"],
+                    "from": pid,
+                    "name": sender["name"],
+                    "sr": max(6000, min(16000, sr)),
+                    "pcm": pcm,
+                    "ts": now,
                 })
-                if len(room["rtcSignals"]) > 150:
-                    room["rtcSignals"] = room["rtcSignals"][-150:]
-                self.send_json({"ok": True, "id": room["nextRtcId"]})
+                room["voiceChunks"] = chunks[-80:]
+                self.send_json({"ok": True, "id": room["nextVoiceChunkId"]})
                 return
 
             if parsed.path == "/api/start":

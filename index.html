@@ -2220,121 +2220,93 @@ const QR = (() => {
     inp.focus();
   });
 
-  // ==================== PRIVATE ROOM WEBRTC VOICE CHAT (MOBILE FIXED) ====================
-  const RTC_CFG = {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      {
-        urls: 'turn:openrelay.metered.ca:80',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      }
-    ],
-    iceCandidatePoolSize: 4
-  };
-
-  // Tiny silent WAV used to unlock <audio> elements inside a user tap on Android/iOS
-  const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+  // ==================== UNIVERSAL PRIVATE ROOM VOICE CHAT (HTTPS LIVE RELAY) ====================
+  // Uses 8kHz mu-law PCM over HTTPS + WebAudio playback:
+  // 100% compatible across Android, iPhone, Desktop, and all mobile 4G/Wi-Fi networks (no WebRTC/TURN needed!).
+  const TARGET_SR = 8000;
+  const CHUNK_SAMPLES = 4800; // 0.60 seconds per chunk (~4.8 KB raw, ~6.4 KB base64)
 
   const voice = {
     joined: false,
     muted: false,
     deafened: false,
     localStream: null,
-    pcs: {},         // peerId -> RTCPeerConnection
-    pendingIce: {},  // peerId -> [RTCIceCandidateInit]
-    peerState: {},   // peerId -> 'connecting' | 'connected'
-    audios: {},      // peerId -> HTMLAudioElement
-    audioPool: [],   // Pre-unlocked <audio> elements for mobile browsers
-    localAnalyser: null,
-    speaking: {},    // peerId -> bool
-    peers: [],       // [{id, name, muted}]
+    audioCtx: null,
+    processor: null,
+    micSource: null,
+    silentGain: null,
+    pcmBuf: [],
+    peers: [],
+    speaking: {},      // peerId -> expiry timestamp
+    nextPlayTime: {},  // peerId -> audioCtx time for gapless playback
     pollTimer: null,
-    meterTimer: null,
-    lastSigId: 0,
-    audioCtx: null
+    uiTimer: null,
+    lastChunkId: 0,
+    polling: false
   };
 
-  function unlockMobileAudioPool() {
-    const container = document.getElementById('voice-audios');
-    if (!container) return;
-    while (voice.audioPool.length < 8) {
-      const a = document.createElement('audio');
-      a.autoplay = true;
-      a.playsInline = true;
-      a.setAttribute('playsinline', '');
-      a.setAttribute('webkit-playsinline', '');
-      a.preload = 'auto';
-      a.volume = 1.0;
-      a.src = SILENT_WAV;
-      container.appendChild(a);
-      voice.audioPool.push(a);
+  // Standard ITU G.711 mu-law encode/decode (tiny, ultra-fast, works on every browser)
+  function linearToMuLaw(sample) {
+    let s = Math.max(-32768, Math.min(32767, Math.round(sample * 32767)));
+    let sign = (s < 0) ? 0x80 : 0;
+    if (s < 0) s = -s;
+    if (s > 32635) s = 32635;
+    s += 0x84;
+    let exp = 7;
+    for (let mask = 0x4000; (s & mask) === 0 && exp > 0; exp--, mask >>= 1) {}
+    const mantissa = (s >> (exp + 3)) & 0x0F;
+    return (~(sign | (exp << 4) | mantissa)) & 0xFF;
+  }
+
+  function muLawToLinear(u) {
+    u = (~u) & 0xFF;
+    const sign = u & 0x80;
+    const exp = (u >> 4) & 0x07;
+    const mantissa = u & 0x0F;
+    let t = ((mantissa << 3) + 0x84) << exp;
+    t -= 0x84;
+    return (sign ? -t : t) / 32768.0;
+  }
+
+  function bytesToB64(uint8) {
+    let bin = '';
+    for (let i = 0; i < uint8.length; i++) bin += String.fromCharCode(uint8[i]);
+    return btoa(bin);
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function ensureVoiceCtx() {
+    if (!voice.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) voice.audioCtx = new AC();
     }
-    // Play silent WAV inside user gesture to permanently unlock all pooled elements on Android/iOS
-    voice.audioPool.forEach(a => {
-      if (!a.srcObject) {
-        a.muted = false;
-        a.volume = 1.0;
-        const pr = a.play();
-        if (pr && pr.catch) pr.catch(() => {});
+    if (voice.audioCtx && voice.audioCtx.state === 'suspended') {
+      voice.audioCtx.resume().catch(() => {});
+    }
+    // Play a 1-sample silent buffer to guarantee speaker unlock on iOS/Android
+    try {
+      if (voice.audioCtx) {
+        const b = voice.audioCtx.createBuffer(1, 1, voice.audioCtx.sampleRate);
+        const s = voice.audioCtx.createBufferSource();
+        s.buffer = b;
+        s.connect(voice.audioCtx.destination);
+        s.start(0);
       }
-    });
-    // Also retry any active peer audio elements
-    Object.values(voice.audios).forEach(a => {
-      a.muted = voice.deafened;
-      a.volume = 1.0;
-      const pr = a.play();
-      if (pr && pr.catch) pr.catch(() => {});
-    });
+    } catch (e) {}
+    return voice.audioCtx;
   }
 
-  function acquireAudioEl(peerId) {
-    if (voice.audios[peerId]) return voice.audios[peerId];
-    let a = voice.audioPool.find(el => !el.dataset.peerId);
-    if (!a) {
-      a = document.createElement('audio');
-      a.autoplay = true;
-      a.playsInline = true;
-      a.setAttribute('playsinline', '');
-      a.setAttribute('webkit-playsinline', '');
-      document.getElementById('voice-audios').appendChild(a);
-      voice.audioPool.push(a);
-    }
-    a.dataset.peerId = peerId;
-    voice.audios[peerId] = a;
-    return a;
-  }
-
-  function releaseAudioEl(peerId) {
-    const a = voice.audios[peerId];
-    if (a) {
-      try { a.pause(); a.srcObject = null; delete a.dataset.peerId; } catch (e) {}
-      delete voice.audios[peerId];
-    }
-  }
-
-  // Resume any blocked remote audio on any tap anywhere in the app
+  // Keep AudioContext unlocked on any touch on mobile
   document.addEventListener('pointerdown', () => {
-    if (!voice.joined) return;
-    Object.values(voice.audios).forEach(a => {
-      if (a.srcObject && a.paused) {
-        a.muted = voice.deafened;
-        a.volume = 1.0;
-        a.play().catch(() => {});
-      }
-    });
+    if (voice.joined && voice.audioCtx && voice.audioCtx.state === 'suspended') {
+      voice.audioCtx.resume().catch(() => {});
+    }
   }, { passive: true });
 
   function renderVoiceUI() {
@@ -2370,171 +2342,16 @@ const QR = (() => {
       micBtn.title = 'اضغط لتشغيل المايك والكلام مع الروم';
     }
 
+    const now = Date.now();
     if (voice.peers && voice.peers.length > 0) {
       bar.classList.remove('hidden');
       bar.innerHTML = `<span style="color:#34d399;">🎙️ الصوت:</span>` + voice.peers.map(p => {
-        const isSpk = !p.muted && !!voice.speaking[p.id];
-        const st = (p.id !== session.playerId && voice.joined) ? voice.peerState[p.id] : 'connected';
-        const icon = p.muted ? '🔇' : (st === 'connecting' ? '⏳' : '🟢');
-        return `<span class="vp-chip ${isSpk ? 'speaking' : ''} ${p.muted ? 'muted-chip' : ''}">${icon} ${esc(p.name)}</span>`;
+        const isSpk = !p.muted && (voice.speaking[p.id] || 0) > now;
+        return `<span class="vp-chip ${isSpk ? 'speaking' : ''} ${p.muted ? 'muted-chip' : ''}">${p.muted ? '🔇' : '🟢'} ${esc(p.name)}</span>`;
       }).join('');
     } else {
       bar.classList.add('hidden');
       bar.innerHTML = '';
-    }
-  }
-
-  function attachLocalMeter(stream) {
-    try {
-      if (!voice.audioCtx) {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (AC) voice.audioCtx = new AC();
-      }
-      if (!voice.audioCtx) return;
-      if (voice.audioCtx.state === 'suspended') voice.audioCtx.resume().catch(() => {});
-      const src = voice.audioCtx.createMediaStreamSource(stream);
-      const analyser = voice.audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      voice.localAnalyser = { analyser, data: new Uint8Array(analyser.frequencyBinCount) };
-    } catch (e) {}
-  }
-
-  function startVoiceMeter() {
-    if (voice.meterTimer) return;
-    voice.meterTimer = setInterval(() => {
-      if (!voice.localAnalyser || !session.playerId) return;
-      voice.localAnalyser.analyser.getByteFrequencyData(voice.localAnalyser.data);
-      let sum = 0;
-      for (let i = 0; i < voice.localAnalyser.data.length; i++) sum += voice.localAnalyser.data[i];
-      const isNow = (sum / voice.localAnalyser.data.length) > 14;
-      if (!!voice.speaking[session.playerId] !== isNow) {
-        voice.speaking[session.playerId] = isNow;
-        renderVoiceUI();
-      }
-    }, 200);
-  }
-
-  function closePeer(peerId) {
-    if (voice.pcs[peerId]) {
-      try { voice.pcs[peerId].close(); } catch (e) {}
-      delete voice.pcs[peerId];
-    }
-    releaseAudioEl(peerId);
-    delete voice.pendingIce[peerId];
-    delete voice.peerState[peerId];
-    delete voice.speaking[peerId];
-  }
-
-  function sendRtcSignal(toId, kind, data) {
-    if (!session.roomCode || !session.playerId) return;
-    fetch('/api/voice/signal', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        roomCode: session.roomCode,
-        fromId: session.playerId,
-        toId,
-        kind,
-        data
-      })
-    }).catch(() => {});
-  }
-
-  async function flushPendingIce(peerId) {
-    const pc = voice.pcs[peerId];
-    const q = voice.pendingIce[peerId];
-    if (!pc || !pc.remoteDescription || !q || !q.length) return;
-    voice.pendingIce[peerId] = [];
-    for (const cand of q) {
-      try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (e) {}
-    }
-  }
-
-  function createPeerConnection(peerId) {
-    closePeer(peerId);
-    const pc = new RTCPeerConnection(RTC_CFG);
-    voice.pcs[peerId] = pc;
-    voice.pendingIce[peerId] = [];
-    voice.peerState[peerId] = 'connecting';
-    renderVoiceUI();
-
-    if (voice.localStream) {
-      voice.localStream.getTracks().forEach(track => pc.addTrack(track, voice.localStream));
-    }
-
-    pc.onicecandidate = ev => {
-      if (ev.candidate) {
-        sendRtcSignal(peerId, 'ice', ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
-      }
-    };
-
-    pc.ontrack = ev => {
-      // IMPORTANT: Do NOT attach remote WebRTC stream to WebAudio AudioContext on mobile
-      // (causes Chrome Android mute/earpiece bug). Use the pre-unlocked <audio> directly!
-      const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
-      const audio = acquireAudioEl(peerId);
-      audio.src = '';
-      audio.srcObject = stream;
-      audio.muted = voice.deafened;
-      audio.volume = 1.0;
-      const p = audio.play();
-      if (p && p.catch) {
-        p.catch(() => {
-          showToast('🔊 اضغط على الشاشة لتشغيل صوت الروم');
-        });
-      }
-      voice.peerState[peerId] = 'connected';
-      renderVoiceUI();
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      const st = pc.iceConnectionState;
-      if (st === 'connected' || st === 'completed') {
-        voice.peerState[peerId] = 'connected';
-        renderVoiceUI();
-      } else if (st === 'failed') {
-        closePeer(peerId);
-        renderVoiceUI();
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
-        voice.peerState[peerId] = 'connected';
-        renderVoiceUI();
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        closePeer(peerId);
-        renderVoiceUI();
-      }
-    };
-    return pc;
-  }
-
-  async function syncVoicePeers(peers) {
-    if (!session.roomCode) {
-      voice.peers = [];
-      renderVoiceUI();
-      return;
-    }
-    voice.peers = peers || [];
-    renderVoiceUI();
-    if (!voice.joined) return;
-
-    const activeIds = new Set(voice.peers.map(p => p.id));
-    for (const pid of Object.keys(voice.pcs)) {
-      if (!activeIds.has(pid)) closePeer(pid);
-    }
-    for (const p of voice.peers) {
-      if (p.id === session.playerId) continue;
-      if (!voice.pcs[p.id] && String(session.playerId) > String(p.id)) {
-        try {
-          const pc = createPeerConnection(p.id);
-          const offer = await pc.createOffer({ offerToReceiveAudio: true });
-          await pc.setLocalDescription(offer);
-          sendRtcSignal(p.id, 'offer', { type: offer.type, sdp: offer.sdp });
-        } catch (e) {}
-      }
     }
   }
 
@@ -2546,13 +2363,73 @@ const QR = (() => {
     }
     voice.peers = peers || [];
     renderVoiceUI();
-    if (voice.joined) syncVoicePeers(voice.peers);
   }
 
-  async function pollVoiceSignals() {
-    if (!voice.joined || !session.roomCode || !session.playerId) return;
+  function sendAudioChunk(samples) {
+    if (!voice.joined || voice.muted || !session.roomCode || !session.playerId) return;
+    // Voice Activity Detection (VAD): skip pure silence to save bandwidth
+    let maxAmp = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const a = Math.abs(samples[i]);
+      if (a > maxAmp) maxAmp = a;
+    }
+    if (maxAmp < 0.015) return;
+
+    voice.speaking[session.playerId] = Date.now() + 850;
+    renderVoiceUI();
+
+    const encoded = new Uint8Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      encoded[i] = linearToMuLaw(samples[i]);
+    }
+    fetch('/api/voice/chunk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        roomCode: session.roomCode,
+        playerId: session.playerId,
+        sr: TARGET_SR,
+        pcm: bytesToB64(encoded)
+      })
+    }).catch(() => {});
+  }
+
+  function playIncomingChunk(chunk) {
+    if (voice.deafened) return;
+    const ctx = ensureVoiceCtx();
+    if (!ctx) return;
     try {
-      const r = await fetch(`/api/voice/poll?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=${voice.lastSigId}`);
+      const bytes = b64ToBytes(chunk.pcm);
+      const sr = chunk.sr || TARGET_SR;
+      const buf = ctx.createBuffer(1, bytes.length, sr);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < bytes.length; i++) {
+        ch[i] = muLawToLinear(bytes[i]);
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      // Slight gain boost so mobile speakers sound loud & clear
+      const gain = ctx.createGain();
+      gain.gain.value = 1.6;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      let startAt = voice.nextPlayTime[chunk.from] || now;
+      if (startAt < now || startAt - now > 1.5) startAt = now + 0.03;
+      src.start(startAt);
+      voice.nextPlayTime[chunk.from] = startAt + buf.duration;
+
+      voice.speaking[chunk.from] = Date.now() + Math.round(buf.duration * 1000) + 250;
+      renderVoiceUI();
+    } catch (e) {}
+  }
+
+  async function pollVoiceChunks() {
+    if (!voice.joined || !session.roomCode || !session.playerId || voice.polling) return;
+    voice.polling = true;
+    try {
+      const r = await fetch(`/api/voice/chunks?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=${voice.lastChunkId}`);
       if (r.status === 404 || r.status === 403) {
         leaveVoiceChat(true);
         return;
@@ -2560,42 +2437,21 @@ const QR = (() => {
       if (!r.ok) return;
       const data = await r.json();
       if (Array.isArray(data.voicePeers)) {
-        await syncVoicePeers(data.voicePeers);
+        voice.peers = data.voicePeers;
       }
-      const sigs = data.signals || [];
-      for (const s of sigs) {
-        if (s.id > voice.lastSigId) voice.lastSigId = s.id;
-        const from = s.from;
-        if (s.kind === 'offer') {
-          try {
-            const pc = createPeerConnection(from);
-            await pc.setRemoteDescription(new RTCSessionDescription(s.data));
-            await flushPendingIce(from);
-            const ans = await pc.createAnswer();
-            await pc.setLocalDescription(ans);
-            sendRtcSignal(from, 'answer', { type: ans.type, sdp: ans.sdp });
-          } catch (e) {}
-        } else if (s.kind === 'answer') {
-          const pc = voice.pcs[from];
-          if (pc && pc.signalingState === 'have-local-offer') {
-            try {
-              await pc.setRemoteDescription(new RTCSessionDescription(s.data));
-              await flushPendingIce(from);
-            } catch (e) {}
-          }
-        } else if (s.kind === 'ice') {
-          const pc = voice.pcs[from];
-          if (pc && s.data) {
-            if (pc.remoteDescription) {
-              try { await pc.addIceCandidate(new RTCIceCandidate(s.data)); } catch (e) {}
-            } else {
-              voice.pendingIce[from] = voice.pendingIce[from] || [];
-              voice.pendingIce[from].push(s.data);
-            }
-          }
-        }
+      if (typeof data.latestId === 'number' && data.latestId > voice.lastChunkId) {
+        voice.lastChunkId = data.latestId;
       }
-    } catch (e) {}
+      const chunks = data.chunks || [];
+      for (const c of chunks) {
+        if (c.id > voice.lastChunkId) voice.lastChunkId = c.id;
+        playIncomingChunk(c);
+      }
+      renderVoiceUI();
+    } catch (e) {
+    } finally {
+      voice.polling = false;
+    }
   }
 
   async function joinVoiceChat() {
@@ -2604,8 +2460,8 @@ const QR = (() => {
       showToast('المايك بيشتغل على رابط الموقع الآمن (HTTPS) بس 🎙️');
       return;
     }
-    // CRITICAL: Unlock mobile <audio> elements synchronously inside user tap BEFORE any await!
-    unlockMobileAudioPool();
+    // Unlock AudioContext immediately inside tap gesture
+    const ctx = ensureVoiceCtx();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -2614,32 +2470,70 @@ const QR = (() => {
       voice.joined = true;
       voice.muted = false;
       voice.deafened = false;
-      voice.lastSigId = 0;
-      attachLocalMeter(stream);
-      startVoiceMeter();
+      voice.pcmBuf = [];
+      voice.nextPlayTime = {};
+
+      // Downsample mic input to 8kHz mono and send compact mu-law chunks
+      const micSource = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0; // Prevents hearing your own echo
+
+      const ratio = ctx.sampleRate / TARGET_SR;
+      processor.onaudioprocess = ev => {
+        if (!voice.joined || voice.muted) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        for (let i = 0; i < input.length; i += ratio) {
+          voice.pcmBuf.push(input[Math.floor(i)]);
+        }
+        if (voice.pcmBuf.length >= CHUNK_SAMPLES) {
+          const slice = voice.pcmBuf.splice(0, CHUNK_SAMPLES);
+          sendAudioChunk(slice);
+        }
+      };
+
+      micSource.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      voice.micSource = micSource;
+      voice.processor = processor;
+      voice.silentGain = silentGain;
 
       const data = await apiPost('/api/voice/join', {
         roomCode: session.roomCode,
         playerId: session.playerId,
         muted: false
       });
-      showToast('🎙️ المايك شغال! جاري توصيل الصوت مع الروم...');
-      if (data.voicePeers) await syncVoicePeers(data.voicePeers);
+      // Skip any old chunks before we joined
+      try {
+        const initR = await fetch(`/api/voice/chunks?code=${encodeURIComponent(session.roomCode)}&playerId=${encodeURIComponent(session.playerId)}&since=999999999`);
+        if (initR.ok) {
+          const initD = await initR.json();
+          voice.lastChunkId = initD.latestId || 0;
+        }
+      } catch (e) { voice.lastChunkId = 0; }
+
+      if (data.voicePeers) voice.peers = data.voicePeers;
+      renderVoiceUI();
+      showToast('🎙️ المايك شغال! اتكلم دلوقتي مع صحابك في الروم');
+
       if (voice.pollTimer) clearInterval(voice.pollTimer);
-      voice.pollTimer = setInterval(pollVoiceSignals, 900);
-      pollVoiceSignals();
+      voice.pollTimer = setInterval(pollVoiceChunks, 500);
+      if (voice.uiTimer) clearInterval(voice.uiTimer);
+      voice.uiTimer = setInterval(renderVoiceUI, 450);
     } catch (e) {
       showToast('اسمح للمتصفح بالمايك عشان تتكلم مع صحابك 🎙️');
     }
   }
 
   async function toggleMicMute() {
-    unlockMobileAudioPool();
+    ensureVoiceCtx();
     if (!voice.joined) {
       await joinVoiceChat();
       return;
     }
     voice.muted = !voice.muted;
+    voice.pcmBuf = [];
     if (voice.localStream) {
       voice.localStream.getAudioTracks().forEach(t => { t.enabled = !voice.muted; });
     }
@@ -2653,12 +2547,8 @@ const QR = (() => {
   }
 
   function toggleVoiceDeafen() {
-    unlockMobileAudioPool();
+    ensureVoiceCtx();
     voice.deafened = !voice.deafened;
-    Object.values(voice.audios).forEach(a => {
-      a.muted = voice.deafened;
-      if (!voice.deafened && a.srcObject && a.paused) a.play().catch(() => {});
-    });
     renderVoiceUI();
     showToast(voice.deafened ? '🔕 صوت الروم مكتوم' : '🔊 صوت الروم شغال');
   }
@@ -2669,17 +2559,19 @@ const QR = (() => {
     voice.muted = false;
     voice.deafened = false;
     voice.peers = [];
+    voice.pcmBuf = [];
+    voice.speaking = {};
+    voice.nextPlayTime = {};
     if (voice.pollTimer) { clearInterval(voice.pollTimer); voice.pollTimer = null; }
-    if (voice.meterTimer) { clearInterval(voice.meterTimer); voice.meterTimer = null; }
-    for (const pid of Object.keys(voice.pcs)) closePeer(pid);
+    if (voice.uiTimer) { clearInterval(voice.uiTimer); voice.uiTimer = null; }
+    try { if (voice.processor) voice.processor.disconnect(); } catch (e) {}
+    try { if (voice.micSource) voice.micSource.disconnect(); } catch (e) {}
+    try { if (voice.silentGain) voice.silentGain.disconnect(); } catch (e) {}
+    voice.processor = null; voice.micSource = null; voice.silentGain = null;
     if (voice.localStream) {
       voice.localStream.getTracks().forEach(t => t.stop());
       voice.localStream = null;
     }
-    voice.localAnalyser = null;
-    voice.speaking = {};
-    voice.pendingIce = {};
-    voice.peerState = {};
     if (wasJoined && session.roomCode && session.playerId) {
       fetch('/api/voice/leave', {
         method: 'POST',
